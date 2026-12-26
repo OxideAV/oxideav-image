@@ -74,6 +74,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Hardware codecs
+
+When the registry holds several implementations of a codec — the
+pure-Rust one and a hardware bridge — the gateway uses a software one
+and turns to hardware only when no software implementation takes the
+stream. `OpenOptions::with_hardware` / `SaveOptions::with_hardware`
+change that:
+
+```rust
+use oxideav_image::{HardwarePolicy, OpenOptions};
+
+let opts = OpenOptions::new().with_hardware(HardwarePolicy::HardwareFirst);
+```
+
+`SoftwareFirst` is the default; `SoftwareOnly` and `HardwareOnly` never
+construct the other class. An implementation that refuses the stream
+before producing a picture gives way to the next one, which starts over
+on the same input; `HardwarePolicy` documents the order and the error
+reported when every candidate fails.
+
 ## Limits
 
 `OpenOptions::max_pixels` is a budget over the decoded pixels of the
@@ -101,12 +121,12 @@ of parsing the header itself.
 |---|---|
 | `Io` | File or stream I/O failed. |
 | `UnknownFormat` | No container probed the input, the name / extension matches nothing with a muxer, or the extension belongs to a codec-only crate with no demuxer. |
-| `NoImage` | A container matched but holds no video stream with a registered decoder, or decoded no picture. |
+| `NoImage` | A container matched but holds no video stream whose codec has a registered decoder, or decoded no picture without any decoder failing. |
 | `Unsupported` | No encoder for the codec, no layout of the ladder accepted, mixed geometries into a one-geometry container or a codec-only format, a picture whose converted shape differs from its output stream's, a planar layout asked for as packed bytes, a `crop` origin off the chroma grid or on a bit-packed layout. |
 | `InvalidData` | Caller data inconsistent with its geometry (buffer length, plane count, stride, a plane too small for the stated size), a crop window outside the picture, a stream without a pixel format whose decoder reports none, a decoded picture that does not match the shape its decoder reports (a shape change with neither event nor generation bump). |
 | `LimitExceeded` | `max_pixels` would be exceeded. |
 | `Restricted` | The probed container or a video stream's codec is refused by the allow / deny lists; nothing was decoded. |
-| `Core` | A registry, demuxer, decoder, muxer or encoder error, unchanged. |
+| `Core` | A registry, demuxer, decoder, muxer or encoder error, unchanged. When a codec has several registered implementations and all of them fail, the error of a software one, a data error (`InvalidData`) ahead of a refusal (see `HardwarePolicy`). |
 
 ### What the gateway deliberately does not do
 

@@ -47,8 +47,9 @@ source has none.
 ### Format resolution
 
 - **Opening:** the registry's probe (magic bytes, extension hint as a
-  tie-breaker) picks the container; every video stream gets the
-  registry's first decoder; other streams are skipped. Pictures come
+  tie-breaker) picks the container; every video stream gets a decoder
+  chosen among the registered implementations of its codec (next
+  point); other streams are skipped. Pictures come
   back in packet order; `Image::stream()` says which stream each came
   from (a HEIF with a primary item and a sequence track yields the
   still from stream 0 and the track's frames from stream 1). **The
@@ -64,6 +65,40 @@ source has none.
   a stream with no label opens when its decoder knows the layout. The
   merged parameters are shared by the stream's pictures of one shape
   (`Image::params()` says what the picture is).
+- **Which implementation** (`HardwarePolicy`, on
+  `OpenOptions::hardware` and `SaveOptions::hardware`): a codec id can
+  have several implementations in the registry, a software one and
+  hardware bridges, in registration order. The gateway tries them
+  class first (software by default; `HardwareFirst` reverses it,
+  `SoftwareOnly` / `HardwareOnly` exclude the other class), then by
+  ascending `CodecCapabilities::priority`, then by registration order,
+  an implementation whose declared limits do not take the stream last.
+  A candidate that fails before it has produced anything — its factory
+  refuses, or a packet, a picture request or the flush errors while no
+  picture has come out — is dropped and the next one starts over on
+  the same packets (kept, not copied, while a restart is possible: up
+  to 64 packets, and none at all for a codec with one implementation);
+  what the dropped decoder reported about its output is forgotten.
+  After its first picture a decoder is never swapped. Encoders follow
+  the same rule per geometry group, "produced" meaning a packet; the
+  target description (`resolve_target`: accepted layouts, option
+  schema, layer support) and the layout ladder are those of the
+  candidate tried first, and the gateway's own knobs (`quality`,
+  `threads`, `loop_count`) are set per candidate from its own schema.
+  **When all fail** the error is a candidate's own (`ImageError::Core`,
+  unchanged): a software candidate's when one was tried, among those
+  one that describes the data (`InvalidData`) over any other and any
+  other over a refusal (`Unsupported`, not found), the earliest tried
+  on a tie — so the verdict on a file does not depend on the host's
+  bridges. A stream whose codec has no registered decoder is skipped,
+  as before; one whose every candidate refuses is that error when its
+  packets come ahead of the file's first picture (a later stream is
+  not promoted to primary) or when the file yields no picture, and is
+  skipped behind a decoded picture. Nothing in the gateway probes a
+  format by decoding it: "does this format apply" is the registry's
+  container probe (`UnknownFormat`), answered before any decoder
+  exists, so a decoder error always means "this is that format, and
+  it did not decode".
 - **Mid-stream shape changes** (core 0.1.43 `Frame::StreamParams`): a
   decoder whose size or layout changes returns the event just before
   the first picture of the new shape; the gateway folds it into the

@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `HardwarePolicy` with `OpenOptions::hardware` / `with_hardware` and
+  `SaveOptions::hardware` / `with_hardware`: the part hardware
+  implementations play when a codec has several registered ones.
+  `SoftwareFirst` (default), `SoftwareOnly`, `HardwareFirst`,
+  `HardwareOnly`.
+
+### Changed
+
+- Decoders and encoders are chosen among all the registered
+  implementations of a codec instead of the first registered one:
+  software before hardware by default, then ascending
+  `CodecCapabilities::priority`, then registration order. The result
+  no longer depends on the order crates were registered in.
+- An implementation that refuses a stream — at construction, or with
+  an error before its first picture (packet, for an encoder) — gives
+  way to the next candidate, restarted on the same input. After its
+  first output an implementation is never swapped.
+- `resolve_target`, `encoder_options`, `encodes_layers` and the layout
+  ladder describe the encoder that is tried first under the options'
+  policy; the `quality` / `threads` / `loop_count` options are set from
+  each candidate's own schema.
+
+### Fixed
+
+- A decoder that refused a stream at construction was treated as "no
+  decoder registered": the file failed with `NoImage`, or opened on
+  another stream's pictures. The decoder's error is returned (the
+  software candidate's, a data error ahead of a refusal — see
+  `HardwarePolicy`); a refused stream is skipped only behind an
+  already decoded picture.
+
 ## [0.0.8](https://github.com/OxideAV/oxideav-image/compare/v0.0.7...v0.0.8) - 2026-12-13
 
 ### Other
