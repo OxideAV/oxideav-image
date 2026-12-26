@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oxideav_core::{
-    BlobKind, CodecParameters, Decoder, ExecutionContext, Frame, MetadataBlob, OutputParamsWatch,
+    BlobKind, CodecParameters, ExecutionContext, Frame, MetadataBlob, OutputParamsWatch,
     PixelFormat, ReadSeek, RuntimeContext, StreamInfo,
 };
 
@@ -17,6 +17,7 @@ use crate::image::ticks_to_duration;
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::layer::{LayerRecord, Page};
+use crate::select::{DecoderRecipe, HardwarePolicy, StreamDecoder};
 
 /// What a file decoded to: the container that matched, its metadata and
 /// every picture (one for a still; the frames of an animation, burst,
@@ -287,9 +288,24 @@ pub struct OpenOptions {
     /// converts on its own. A layout pixfmt cannot reach from a
     /// picture's fails the open.
     pub pixel_format: Option<PixelFormat>,
+    /// The part hardware-accelerated decoders play when a codec has
+    /// several registered implementations. The default,
+    /// [`HardwarePolicy::SoftwareFirst`], decodes with a software
+    /// implementation and turns to a hardware one only when no software
+    /// implementation takes the stream. [`HardwarePolicy`] has the
+    /// order candidates are tried in, the fallback rule and the error
+    /// reported when all of them fail.
+    pub hardware: HardwarePolicy,
 }
 
 impl OpenOptions {
+    /// Choose the part hardware decoders play (see the `hardware`
+    /// field).
+    pub fn with_hardware(mut self, policy: HardwarePolicy) -> Self {
+        self.hardware = policy;
+        self
+    }
+
     /// Convert every picture to `f` after decoding (see the field).
     pub fn with_pixel_format(mut self, f: PixelFormat) -> Self {
         self.pixel_format = Some(f);
@@ -512,8 +528,17 @@ pub fn decode_vec_with(
 }
 
 /// Decode from any seekable reader: probe the container, open its
-/// demuxer, decode every video stream with the registry's first
-/// decoder, and collect the pictures.
+/// demuxer, decode every video stream with a registered decoder and
+/// collect the pictures.
+///
+/// A codec with several registered implementations is decoded by the
+/// first that takes the stream, in the order and with the fallback
+/// [`HardwarePolicy`] describes ([`OpenOptions::hardware`]). A video
+/// stream whose codec has no registered decoder is skipped. One whose
+/// every candidate refuses is an error — the candidates' own, as
+/// [`HardwarePolicy`] picks it — when the stream would have given the
+/// file's first picture or the file yields no picture at all; behind
+/// an already decoded picture it is skipped like an unknown codec.
 pub fn decode_reader(
     ctx: &RuntimeContext,
     mut reader: Box<dyn ReadSeek>,
@@ -590,9 +615,13 @@ pub fn decode_reader(
     // One decoder per video stream; other streams are skipped.
     let budget = opts.max_pixels.unwrap_or(u64::MAX);
     let execution = opts.execution_context();
-    let mut decoders: Vec<Option<Box<dyn Decoder>>> = Vec::with_capacity(streams.len());
+    let mut decoders: Vec<Option<StreamDecoder>> = Vec::with_capacity(streams.len());
+    // Streams whose every decoder candidate refused at construction.
+    let mut refused: Vec<Option<oxideav_core::Error>> = Vec::with_capacity(streams.len());
     for s in &streams {
-        let dec = if s.params.media_type == oxideav_core::MediaType::Video {
+        let mut dec = None;
+        let mut refusal = None;
+        if s.params.media_type == oxideav_core::MediaType::Video {
             let px = pixels_of(&s.params);
             if px > budget {
                 return Err(Error::limit(format!(
@@ -603,38 +632,41 @@ pub fn decode_reader(
                 )));
             }
             let mut params = s.params.clone();
-            // The budget travels as the `threads` option too, where the
-            // decoder declares one and the caller set none.
-            let declares_threads = ctx
-                .codecs
-                .decoder_options_schema(&params.codec_id)
-                .is_some_and(|schema| schema.iter().any(|f| f.name == "threads"));
-            if declares_threads && !opts.decoder_options.iter().any(|(k, _)| k == "threads") {
-                params.options = params.options.set("threads", execution.threads.to_string());
-            }
             for (k, v) in &opts.decoder_options {
                 params.options = params.options.set(k.clone(), v.clone());
             }
-            ctx.codecs.first_decoder(&params).ok().map(|mut dec| {
-                dec.set_execution_context(&execution);
-                dec
-            })
-        } else {
-            None
-        };
+            let recipe = DecoderRecipe {
+                params,
+                // The budget travels as the `threads` option too, where
+                // the decoder declares one and the caller set none.
+                threads: (!opts.decoder_options.iter().any(|(k, _)| k == "threads"))
+                    .then(|| execution.threads.to_string()),
+                execution: execution.clone(),
+            };
+            match StreamDecoder::open(&ctx.codecs, recipe, opts.hardware) {
+                Ok(d) => dec = d,
+                Err(e) => refusal = Some(e),
+            }
+        }
         decoders.push(dec);
+        refused.push(refusal);
     }
     for ((dec, d), sh) in decoders.iter().zip(&mut decoded).zip(&mut shared) {
         if let Some(dec) = dec
-            && d.watch.prime(&**dec, &mut d.params)
+            && d.watch.prime(dec.decoder(), &mut d.params)
         {
             *sh = Arc::new(d.params.clone());
         }
     }
     if decoders.iter().all(Option::is_none) {
-        return Err(Error::NoImage(format!(
-            "container '{container}' has no video stream with a registered decoder"
-        )));
+        // A registered decoder that refuses is the file's error; a
+        // codec nobody decodes is not a picture.
+        return Err(match refused.into_iter().flatten().next() {
+            Some(e) => Error::Core(e),
+            None => Error::NoImage(format!(
+                "container '{container}' has no video stream with a registered decoder"
+            )),
+        });
     }
 
     // At least the primary picture: `Some(0)` behaves like `Some(1)`.
@@ -653,11 +685,19 @@ pub fn decode_reader(
         match demuxer.next_packet() {
             Ok(pkt) => {
                 let idx = pkt.stream_index as usize;
+                // The stream that opens the file has no decoder that
+                // takes it: its error, not a later stream's picture
+                // promoted to primary.
+                if images.is_empty()
+                    && let Some(e) = refused.get_mut(idx).and_then(Option::take)
+                {
+                    return Err(e.into());
+                }
                 if let Some(Some(dec)) = decoders.get_mut(idx) {
                     timing[idx].push_back((pkt.pts, pkt.duration));
-                    dec.send_packet(&pkt)?;
+                    dec.send_packet(pkt)?;
                     drain(
-                        dec.as_mut(),
+                        dec,
                         (&streams[idx], &mut shared[idx], &mut decoded[idx]),
                         idx,
                         &mut timing[idx],
@@ -671,9 +711,9 @@ pub fn decode_reader(
             Err(oxideav_core::Error::Eof) => {
                 for (i, slot) in decoders.iter_mut().enumerate() {
                     if let Some(dec) = slot {
-                        let _ = dec.flush();
+                        dec.flush()?;
                         drain(
-                            dec.as_mut(),
+                            dec,
                             (&streams[i], &mut shared[i], &mut decoded[i]),
                             i,
                             &mut timing[i],
@@ -690,9 +730,10 @@ pub fn decode_reader(
         }
     }
     if images.is_empty() {
-        return Err(Error::NoImage(format!(
-            "container '{container}' decoded no picture"
-        )));
+        return Err(match refused.into_iter().flatten().next() {
+            Some(e) => Error::Core(e),
+            None => Error::NoImage(format!("container '{container}' decoded no picture")),
+        });
     }
     resolve_delays(&mut images, streams.len());
     let mut file = ImageFile {
@@ -760,7 +801,7 @@ impl DecodedParams {
 /// Pull every ready frame out of a decoder.
 #[allow(clippy::too_many_arguments)]
 fn drain(
-    dec: &mut dyn Decoder,
+    dec: &mut StreamDecoder,
     (info, shared, decoded): (&StreamInfo, &mut Arc<CodecParameters>, &mut DecodedParams),
     stream_index: usize,
     timing: &mut VecDeque<(Option<i64>, Option<i64>)>,
@@ -774,7 +815,19 @@ fn drain(
         if images.len() >= limit {
             return Ok(());
         }
-        match dec.receive_frame() {
+        let received = dec.receive_frame();
+        if dec.take_swapped() {
+            // Another implementation took over before the first
+            // picture: what the previous one reported about its output
+            // is forgotten, and the new one is read from the stream's
+            // own parameters.
+            decoded.params = stream.clone();
+            decoded.watch.reset();
+            decoded.layer = None;
+            decoded.watch.prime(dec.decoder(), &mut decoded.params);
+            *shared = Arc::new(decoded.params.clone());
+        }
+        match received {
             // A mid-stream shape change announced in band, just before
             // the first picture of the new shape: fold it into the
             // stream's parameters so the pictures after it are labelled
@@ -795,7 +848,7 @@ fn drain(
                 // with a layout the decoder did not emit. Pictures
                 // already built keep the parameters they were built
                 // with (copy on write).
-                if decoded.watch.observe(dec, &mut decoded.params) {
+                if decoded.watch.observe(dec.decoder(), &mut decoded.params) {
                     *shared = Arc::new(decoded.params.clone());
                 }
                 // A frame that is a layer of its stream's canvas says

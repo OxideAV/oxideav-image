@@ -59,6 +59,7 @@ mod layer;
 pub mod layers;
 mod open;
 mod save;
+mod select;
 
 #[cfg(test)]
 mod fixture;
@@ -75,6 +76,8 @@ mod layer_tests;
 mod meta_tests;
 #[cfg(test)]
 mod params_tests;
+#[cfg(test)]
+mod select_tests;
 #[cfg(test)]
 mod stream_params_tests;
 #[cfg(test)]
@@ -95,6 +98,7 @@ pub use save::{
     can_open, codec_only_formats, encode, encode_detailed, encode_frames, encoder_options,
     encodes_layers, resolve_target, save, save_detailed, support,
 };
+pub use select::HardwarePolicy;
 
 /// Re-exported for convenience: the framework's pixel layouts and colour
 /// description, which [`Image`] reports, the metadata-blob types its

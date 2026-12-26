@@ -10,9 +10,10 @@ use crate::error::{Error, Result};
 use crate::image::{Image, duration_to_ticks};
 use crate::ladder;
 use crate::layer::LayerRecord;
+use crate::select::{self, HardwarePolicy, Side};
 use oxideav_core::{
-    BlobKind, CodecId, CodecParameters, ExecutionContext, Frame, MediaType, MetadataBlob,
-    OptionField, Packet, PixelFormat, RuntimeContext, StreamInfo, TimeBase,
+    BlobKind, CodecId, CodecImplementation, CodecParameters, ExecutionContext, Frame, MediaType,
+    MetadataBlob, OptionField, Packet, PixelFormat, RuntimeContext, StreamInfo, TimeBase,
 };
 
 /// Knobs for [`encode`] / [`encode_frames`] / [`save`].
@@ -87,9 +88,26 @@ pub struct SaveOptions {
     /// cannot carry a string-metadata key it was handed, instead of
     /// reporting it in [`Encoded::metadata_dropped`]. Default `false`.
     pub strict_metadata: bool,
+    /// The part hardware-accelerated encoders play when a codec has
+    /// several registered implementations. The default,
+    /// [`HardwarePolicy::SoftwareFirst`], encodes with a software
+    /// implementation and turns to a hardware one only when no software
+    /// implementation takes the pictures. [`HardwarePolicy`] has the
+    /// order candidates are tried in, the fallback rule and the error
+    /// reported when all of them fail. What [`resolve_target`] reports
+    /// (accepted layouts, option schema) and the layout ladder describe
+    /// the candidate tried first.
+    pub hardware: HardwarePolicy,
 }
 
 impl SaveOptions {
+    /// Choose the part hardware encoders play (see the `hardware`
+    /// field).
+    pub fn with_hardware(mut self, policy: HardwarePolicy) -> Self {
+        self.hardware = policy;
+        self
+    }
+
     /// Add one container string-metadata pair (see the
     /// `container_metadata` field).
     pub fn with_container_metadata_entry(
@@ -590,13 +608,11 @@ pub fn resolve_target(
 ) -> Result<EncodeTarget> {
     let target = resolve_format(ctx, format)?;
     let codec = codec_for(ctx, &target, opts);
-    if !ctx.codecs.has_encoder(&codec) {
-        return Err(Error::unsupported(format!(
-            "no registered encoder for codec '{codec}' ({target})"
-        )));
-    }
-    let accepted = declared_formats(ctx, &codec);
-    let options = ctx.codecs.encoder_options_schema(&codec).unwrap_or(&[]);
+    let Some(encoder) = preferred_encoder(ctx, &codec, opts) else {
+        return Err(no_encoder(ctx, &codec, &target, opts));
+    };
+    let accepted = encoder.caps.accepted_pixel_formats.clone();
+    let options = encoder.encoder_options_schema.unwrap_or(&[]);
     let (format, container) = match target {
         Target::Container { name, requested } => (requested, Some(name)),
         Target::CodecOnly(c) => (c, None),
@@ -895,10 +911,8 @@ pub fn encode_detailed(
     };
     let target = resolve_format(ctx, format)?;
     let codec_id = codec_for(ctx, &target, opts);
-    if !ctx.codecs.has_encoder(&codec_id) {
-        return Err(Error::unsupported(format!(
-            "no registered encoder for codec '{codec_id}' ({target})"
-        )));
+    if preferred_encoder(ctx, &codec_id, opts).is_none() {
+        return Err(no_encoder(ctx, &codec_id, &target, opts));
     }
     // A layered list (sub-rectangle frames, or frames that dispose
     // their rectangle) goes out as layers — each frame with its
@@ -907,7 +921,7 @@ pub fn encode_detailed(
     // every frame its full canvas.
     let prepared;
     let (images, layered) = if crate::layer::is_layered(images) {
-        if encoder_takes_layers(ctx, &codec_id) && crate::layer::one_canvas(images) {
+        if encoder_takes_layers(ctx, &codec_id, opts) && crate::layer::one_canvas(images) {
             prepared = crate::layers::clip_to_canvas(images)?;
             (prepared.as_slice(), true)
         } else {
@@ -1182,17 +1196,51 @@ fn candidates(
     ladder::ladder_with_alpha(
         images[0].format(),
         transparent,
-        &declared_formats(ctx, codec_id),
+        &declared_formats(ctx, codec_id, opts),
     )
 }
 
-/// The accepted input layouts the encoder `first_encoder` picks for
-/// `codec_id` declares (empty = undeclared).
-fn declared_formats(ctx: &RuntimeContext, codec_id: &CodecId) -> Vec<PixelFormat> {
-    ctx.codecs
-        .implementations(codec_id)
-        .iter()
-        .find(|i| i.make_encoder.is_some())
+/// The encoder implementation tried first for `codec_id` under the
+/// options' hardware policy: the one whose declarations the gateway
+/// plans a save from.
+fn preferred_encoder<'r>(
+    ctx: &'r RuntimeContext,
+    codec_id: &CodecId,
+    opts: &SaveOptions,
+) -> Option<&'r CodecImplementation> {
+    select::preferred(&ctx.codecs, codec_id, opts.hardware, Side::Encode)
+}
+
+/// Why `codec_id` has no encoder candidate: none registered, or none
+/// the hardware policy admits.
+fn no_encoder(
+    ctx: &RuntimeContext,
+    codec_id: &CodecId,
+    target: &Target,
+    opts: &SaveOptions,
+) -> Error {
+    if ctx.codecs.has_encoder(codec_id) {
+        return Error::unsupported(format!(
+            "{} ({target})",
+            match select::excluded(codec_id, opts.hardware, Side::Encode) {
+                oxideav_core::Error::Unsupported(msg) => msg,
+                other => other.to_string(),
+            }
+        ));
+    }
+    Error::unsupported(format!(
+        "no registered encoder for codec '{codec_id}' ({target})"
+    ))
+}
+
+/// The accepted input layouts the preferred encoder of `codec_id`
+/// declares (empty = undeclared).
+fn declared_formats(
+    ctx: &RuntimeContext,
+    codec_id: &CodecId,
+    opts: &SaveOptions,
+) -> Vec<PixelFormat> {
+    preferred_encoder(ctx, codec_id, opts)
         .map(|i| i.caps.accepted_pixel_formats.clone())
         .unwrap_or_default()
 }
@@ -1254,21 +1302,13 @@ fn encode_attempt(
     let mut streams: Vec<StreamInfo> = Vec::with_capacity(groups.len());
     let mut per_group: Vec<Vec<Packet>> = Vec::with_capacity(groups.len());
     for (gi, g) in groups.iter().enumerate() {
-        let params = encoder_params(
-            ctx,
-            codec_id,
-            g,
-            &images[g.members[0]],
-            images.len() == 1,
-            dst,
-            opts,
-        );
         let (packets, out_params, total) = encode_group(
             ctx,
             images,
             g,
             gi as u32,
-            &params,
+            codec_id,
+            dst,
             matches!(target, Target::Container { .. }),
             time_base,
             default_delay,
@@ -1375,9 +1415,9 @@ fn encode_attempt(
 }
 
 /// Encoder parameters for one geometry group in layout `dst`
-/// (`single`: the whole encode is one picture).
+/// (`single`: the whole encode is one picture), before the options an
+/// implementation's schema decides ([`declared_options`]).
 fn encoder_params(
-    ctx: &RuntimeContext,
     codec_id: &CodecId,
     group: &Group,
     first: &Image,
@@ -1393,9 +1433,20 @@ fn encoder_params(
         params.color_signal = sig;
     }
     params.blobs = opts.stream_blobs(first, single);
+    params
+}
+
+/// `base` with the options for encoder implementation `imp`: the
+/// gateway's own knobs where its schema declares them, then the
+/// caller's, verbatim.
+fn declared_options(
+    imp: &CodecImplementation,
+    base: &CodecParameters,
+    opts: &SaveOptions,
+) -> CodecParameters {
+    let mut params = base.clone();
     let declares = |name: &str| {
-        ctx.codecs
-            .encoder_options_schema(codec_id)
+        imp.encoder_options_schema
             .is_some_and(|schema| schema.iter().any(|f| f.name == name))
     };
     if let Some(q) = opts.quality
@@ -1411,7 +1462,7 @@ fn encoder_params(
             .set("threads", opts.execution_context().threads.to_string());
     }
     if declares("loop_count")
-        && let Some(v) = opts.loop_option(codec_id, None)
+        && let Some(v) = opts.loop_option(&params.codec_id, None)
     {
         params.options = params.options.set("loop_count", v);
     }
@@ -1421,13 +1472,93 @@ fn encoder_params(
     params
 }
 
-/// Encode the pictures of one group on one encoder: the packets (stamped
-/// with `stream_index` and, when there is one per picture, with this
+/// Why one encoder implementation did not encode a group.
+enum GroupFailure {
+    /// The implementation refused — at construction, or with an error
+    /// before it produced a packet: the next candidate starts over.
+    Encoder(Error),
+    /// Not the implementation's doing (a conversion, a picture of the
+    /// wrong shape) or an error after output: no other candidate is
+    /// tried.
+    Final(Error),
+}
+
+/// How much a failed encode says about the pictures: lower wins the
+/// verdict (see [`HardwarePolicy`]).
+fn failure_rank(e: &Error) -> u8 {
+    match e {
+        Error::Core(e) => select::core_rank(e),
+        Error::InvalidData(_) => 0,
+        Error::Unsupported(_) | Error::UnknownFormat(_) => 2,
+        _ => 1,
+    }
+}
+
+/// Encode the pictures of one group: the packets (stamped with
+/// `stream_index` and, when there is one per picture, with this
 /// group's timing), the encoder's output parameters and the group's
 /// total duration in ticks.
+///
+/// The codec's encoder implementations are tried in the order of the
+/// options' [`HardwarePolicy`]; one that refuses before it produced a
+/// packet is replaced by the next, which starts over on the same
+/// pictures.
 #[allow(clippy::too_many_arguments)]
 fn encode_group(
     ctx: &RuntimeContext,
+    images: &[Image],
+    group: &Group,
+    stream_index: u32,
+    codec_id: &CodecId,
+    dst: PixelFormat,
+    has_muxer: bool,
+    time_base: TimeBase,
+    default_delay: Duration,
+    opts: &SaveOptions,
+) -> Result<(Vec<Packet>, CodecParameters, i64)> {
+    let base = encoder_params(
+        codec_id,
+        group,
+        &images[group.members[0]],
+        images.len() == 1,
+        dst,
+        opts,
+    );
+    let candidates = select::ranked(
+        &ctx.codecs,
+        codec_id,
+        Some(&base),
+        opts.hardware,
+        Side::Encode,
+    );
+    let mut failures: Vec<(bool, Error)> = Vec::new();
+    for imp in candidates {
+        let params = declared_options(imp, &base, opts);
+        match encode_group_on(
+            imp,
+            images,
+            group,
+            stream_index,
+            &params,
+            has_muxer,
+            time_base,
+            default_delay,
+            opts,
+        ) {
+            Ok(done) => return Ok(done),
+            Err(GroupFailure::Encoder(e)) => failures.push((imp.caps.hardware_accelerated, e)),
+            Err(GroupFailure::Final(e)) => return Err(e),
+        }
+    }
+    Err(select::verdict(failures, failure_rank).unwrap_or_else(|| {
+        Error::unsupported(format!("no registered encoder for codec '{codec_id}'"))
+    }))
+}
+
+/// [`encode_group`] on one encoder implementation.
+#[allow(clippy::too_many_arguments)]
+fn encode_group_on(
+    imp: &CodecImplementation,
     images: &[Image],
     group: &Group,
     stream_index: u32,
@@ -1436,20 +1567,40 @@ fn encode_group(
     time_base: TimeBase,
     default_delay: Duration,
     opts: &SaveOptions,
-) -> Result<(Vec<Packet>, CodecParameters, i64)> {
+) -> std::result::Result<(Vec<Packet>, CodecParameters, i64), GroupFailure> {
+    use GroupFailure::{Encoder as Refused, Final};
     let codec_id = &params.codec_id;
     let dst = params.pixel_format.unwrap_or(PixelFormat::Rgba);
     let n = group.members.len();
     let execution = opts.execution_context();
-    let mut encoder = ctx.codecs.first_encoder(params)?;
-    encoder.set_execution_context(&execution);
+    let make = |params: &CodecParameters| -> oxideav_core::Result<Box<dyn oxideav_core::Encoder>> {
+        let Some(factory) = imp.make_encoder else {
+            return Err(oxideav_core::Error::CodecNotFound(format!(
+                "'{}' has no encoder",
+                imp.caps.implementation
+            )));
+        };
+        let mut enc = factory(params)?;
+        enc.set_execution_context(&execution);
+        Ok(enc)
+    };
+    let mut encoder = make(params).map_err(|e| Refused(e.into()))?;
     let mut packets: Vec<Packet> = Vec::new();
+    // An encoder error is the implementation's refusal until a packet
+    // has come out of it.
+    let fault = |e: oxideav_core::Error, packets: &[Packet]| {
+        if packets.is_empty() {
+            Refused(e.into())
+        } else {
+            Final(e.into())
+        }
+    };
     let mut pts: i64 = 0;
     let mut ticks: Vec<(i64, i64)> = Vec::with_capacity(n);
     for &i in &group.members {
         let img = &images[i];
-        let converted = img.to_format(dst)?;
-        same_shape(&converted, group, dst, i)?;
+        let converted = img.to_format(dst).map_err(Final)?;
+        same_shape(&converted, group, dst, i).map_err(Final)?;
         let (mut frame, _) = converted.into_video_frame();
         frame.set_blobs(frame_blobs(img, group, opts));
         frame.pts = Some(pts);
@@ -1461,15 +1612,18 @@ fn encode_group(
         let d = duration_to_ticks(delay, time_base);
         ticks.push((pts, d));
         pts += d;
-        encoder.send_frame(&Frame::Video(frame))?;
+        encoder
+            .send_frame(&Frame::Video(frame))
+            .map_err(|e| fault(e, &packets))?;
         drain_packets_between_frames(encoder.as_mut(), &mut packets);
     }
-    encoder.flush()?;
-    drain_packets(encoder.as_mut(), &mut packets)?;
+    encoder.flush().map_err(|e| fault(e, &packets))?;
+    // Fails only while nothing has come out.
+    drain_packets(encoder.as_mut(), &mut packets).map_err(Refused)?;
     if packets.is_empty() {
-        return Err(Error::unsupported(format!(
+        return Err(Refused(Error::unsupported(format!(
             "encoder '{codec_id}' produced no packets for {dst:?} input"
-        )));
+        ))));
     }
     if packets.len() == 1 && n > 1 && has_muxer {
         // The encoder folded every picture into one packet (png writes
@@ -1479,20 +1633,20 @@ fn encode_group(
         // and let the muxer do the assembly with our timing.
         packets.clear();
         for &i in &group.members {
-            let mut enc = ctx.codecs.first_encoder(params)?;
-            enc.set_execution_context(&execution);
-            let (mut frame, _) = images[i].to_format(dst)?.into_video_frame();
+            let mut enc = make(params).map_err(|e| Final(e.into()))?;
+            let (mut frame, _) = images[i].to_format(dst).map_err(Final)?.into_video_frame();
             frame.set_blobs(frame_blobs(&images[i], group, opts));
             frame.pts = Some(0);
-            enc.send_frame(&Frame::Video(frame))?;
-            enc.flush()?;
+            enc.send_frame(&Frame::Video(frame))
+                .map_err(|e| Final(e.into()))?;
+            enc.flush().map_err(|e| Final(e.into()))?;
             let before = packets.len();
-            drain_packets(enc.as_mut(), &mut packets)?;
+            drain_packets(enc.as_mut(), &mut packets).map_err(Final)?;
             if packets.len() != before + 1 {
-                return Err(Error::unsupported(format!(
+                return Err(Final(Error::unsupported(format!(
                     "encoder '{codec_id}' produced {} packet(s) for one picture",
                     packets.len() - before
-                )));
+                ))));
             }
         }
     }
@@ -1524,14 +1678,10 @@ fn frame_blobs(img: &Image, group: &Group, opts: &SaveOptions) -> Vec<MetadataBl
     blobs
 }
 
-/// Whether the encoder `first_encoder` picks for `codec_id` declares
-/// that it writes the [`LayerRecord`] of its frames.
-fn encoder_takes_layers(ctx: &RuntimeContext, codec_id: &CodecId) -> bool {
-    ctx.codecs
-        .implementations(codec_id)
-        .iter()
-        .find(|i| i.make_encoder.is_some())
-        .is_some_and(|i| i.caps.embeds_blob(&LayerRecord::kind()))
+/// Whether the preferred encoder of `codec_id` declares that it
+/// writes the [`LayerRecord`] of its frames.
+fn encoder_takes_layers(ctx: &RuntimeContext, codec_id: &CodecId, opts: &SaveOptions) -> bool {
+    preferred_encoder(ctx, codec_id, opts).is_some_and(|i| i.caps.embeds_blob(&LayerRecord::kind()))
 }
 
 /// Whether a layered list saved as `format` (a container name, file
@@ -1543,7 +1693,7 @@ fn encoder_takes_layers(ctx: &RuntimeContext, codec_id: &CodecId) -> bool {
 /// does not resolve.
 pub fn encodes_layers(ctx: &RuntimeContext, format: &str, opts: &SaveOptions) -> bool {
     resolve_format(ctx, format)
-        .is_ok_and(|target| encoder_takes_layers(ctx, &codec_for(ctx, &target, opts)))
+        .is_ok_and(|target| encoder_takes_layers(ctx, &codec_for(ctx, &target, opts), opts))
 }
 
 /// The shape-change policy's guard: every frame an encoder receives has
