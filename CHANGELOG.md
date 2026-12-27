@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `OpenOptions::layers` / `with_layers(true)` (#5): an animation opens
+  as its stored layers — each frame the file's own rectangle with its
+  offset, disposal and blending — instead of composited canvases. The
+  gateway sets the `layers` decoder option on every decoder whose
+  option schema declares it (`oxideav-gif`, `oxideav-png`,
+  `oxideav-webp` after 0.0.17 / 0.1.16 / 0.4.0); a decoder without the
+  option opens composited, as before. Off by default: the default open
+  is unchanged (one picture: 43 allocations and the same time before
+  and after).
+- `opens_layers(ctx, format)`: whether a registered decoder of the
+  format offers its layers.
+- `LayerSequence::open` / `LayerSequence::decode`: a file opened as
+  layers, as a sequence.
+- `ImageFile::canvas_background`: the colour an animation's canvas is
+  composited on — the file's `background_color`, except for PNG, whose
+  `bKGD` does not fill an APNG canvas.
+
 - `ImageFile::canvas_size`, `ImageFile::background` and
   `ImageFile::layers` (#5): the animation's canvas, its background
   colour and the file as a `LayerSequence`, stated once at file level.
@@ -32,6 +49,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open + decode and of encode for one picture through the registry.
 
 ### Changed
+
+- `ImageFile::loop_count` reads the demuxer's `loop_count` pair as
+  plays for every container. `oxideav-gif` reports plays after 0.0.17
+  and reported the NETSCAPE2.0 repeat field before; the gateway tells
+  the two apart in the registry (the newer one's decoder declares the
+  `layers` option) and still adds one for the older, so the answer is
+  the same with either. With the newer crate the previous rule counted
+  one play too many.
+- `LayerSequence::from_file` / `ImageFile::layers` composite on
+  `canvas_background()`: a PNG's `bKGD` is no longer taken as the
+  background of an APNG (transparent black, the APNG rule).
 
 - The `image-layer` record written with each layer leaves its canvas
   words at `0` ("the stream's"): the canvas is the stream's

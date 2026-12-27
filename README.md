@@ -80,29 +80,47 @@ A multi-frame file is a layer sequence: what the animation states once
 — canvas, background colour, loop count — and per frame its offset on
 the canvas, delay, disposal and blending.
 
-```rust
-use oxideav_image::{LayerSequence, OptimizeOptions, SaveOptions, open};
+`open` gives an animation as it is displayed: every frame the whole
+canvas, ready to show. `OpenOptions::with_layers(true)` gives it as it
+is stored: every frame the file's own rectangle, with its offset,
+disposal and blending.
 
-let file = open(&ctx, "anim.gif")?;
+```rust
+use oxideav_image::{LayerSequence, OpenOptions, OptimizeOptions, SaveOptions, open, open_with};
+
+let shown = open(&ctx, "anim.gif")?;                        // full canvases
+let file = open_with(&ctx, "anim.gif", &OpenOptions::new().with_layers(true))?;
 println!("{:?} canvas, {:?} plays", file.canvas_size(), file.loop_count());
 for f in &file {
     println!("{} {:?} {:?} {:?}", f.page(), f.delay(), f.dispose(), f.blend());
 }
 
-let seq: LayerSequence = file.layers()?;
-let shown = seq.coalesce()?;                               // every frame a full canvas
-let small = shown.optimize(&OptimizeOptions::new().with_transparency(true))?;
+let seq: LayerSequence = file.layers()?;                   // or LayerSequence::open(&ctx, path, &opts)
+let coalesced = seq.coalesce()?;                           // every frame a full canvas
+let small = coalesced.optimize(&OptimizeOptions::new().with_transparency(true))?;
 let still = seq.with_background_rgba8([255, 255, 255, 255]).flatten()?;
 small.save(&ctx, "small.gif", &SaveOptions::default())?;   // layers, where the format's encoder takes them
 ```
 
-`oxideav_image::layers` has the same operations on a plain `&[Image]`
+Layers are read from and written to GIF, APNG and animated WebP
+(`oxideav-gif` after 0.0.17, `oxideav-png` after 0.1.16, `oxideav-webp`
+after 0.4.0). `opens_layers(&ctx, "gif")` and
+`encodes_layers(&ctx, "gif", &opts)` tell whether the registered crate
+does; with a decoder that does not, `with_layers(true)` opens the
+composited frames, and with an encoder that does not, a layered list is
+written as full canvases — the file plays the same either way.
+
+`loop_count()` is the number of plays (`0` = forever) for every format,
+with any registered `oxideav-gif`; `SaveOptions::with_loop_count(plays)`
+writes it. `ImageFile::background()` is the colour the file states;
+`canvas_background()` is the one its canvas is composited on (none for
+PNG, whose `bKGD` does not fill an APNG canvas).
+
+`oxideav_image::layers` has the operations on a plain `&[Image]`
 — coalesce, the optimisers (exact, frame, plus, transparency),
 deconstruct / compare, flatten / mosaic / merge, trim, composite of two
 lists, duplicate and zero-delay removal, page and delay edits — at
-8-bit, 16-bit and float depth. `encodes_layers(&ctx, "gif", &opts)`
-tells whether a format's encoder stores sub-rectangles and disposal;
-otherwise the frames are written as full canvases. The rules, the
+8-bit, 16-bit and float depth. The rules, the per-format table, the
 measurements and the record layers travel in are in the
 [engineering notes](ENGINEERING.md#layers).
 

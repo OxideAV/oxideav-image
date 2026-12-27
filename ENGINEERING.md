@@ -10,7 +10,7 @@
 |---|---|
 | `open(&ctx, path)` / `open_with(.., &OpenOptions)` | Probe the file (extension as hint), open its demuxer, decode every video stream → `ImageFile`. |
 | `decode_bytes(&ctx, &[u8])` / `decode_vec(&ctx, Vec<u8>)` / `decode_reader(&ctx, Box<dyn ReadSeek>, &OpenOptions)` | Same from memory (`decode_vec` without a copy) or any seekable reader. `*_with` variants take `OpenOptions`. |
-| `ImageFile` | `container()`, `metadata()`, `loop_count()` (plays, `0` = forever; see *Layers*), `primary()`, `frames()`, `frames_mut()`, `iter()`, `into_frames()`, `into_primary()`, `len()`; `IntoIterator` for `ImageFile` and `&ImageFile`. Metadata: `blobs()`, `stream_blobs(i)`, `blob(&kind)`, `icc()`, `exif()`, `xmp()`, `iptc()`, `has_metadata()`, `retain_blobs(f)`, `strip_metadata()` (see *Metadata*). |
+| `ImageFile` | `container()`, `metadata()`, `loop_count()` (plays, `0` = forever), `canvas_size()`, `background()`, `canvas_background()`, `layers()` (see *Layers*), `primary()`, `frames()`, `frames_mut()`, `iter()`, `into_frames()`, `into_primary()`, `len()`; `IntoIterator` for `ImageFile` and `&ImageFile`. Metadata: `blobs()`, `stream_blobs(i)`, `blob(&kind)`, `icc()`, `exif()`, `xmp()`, `iptc()`, `has_metadata()`, `retain_blobs(f)`, `strip_metadata()` (see *Metadata*). |
 | `Image` | A `VideoFrame` + `CodecParameters`: `width` / `height` / `format` / `color_signal` / `palette`; `palette_alpha`, `palette_rgba(i)`, `palette_entries`, `has_palette_alpha`, `has_alpha` (see *Palette alpha*), `is_opaque` / `has_transparency` (the alpha samples, see *Pixel-format ladder*); `delay`, `timestamp`, `stream`, `index`, `raw_timing`, `time_base`; `to_format(PixelFormat)`, `to_gray8`, `to_rgb8`, `to_rgba8`, `to_gray16`, `to_rgb16`, `to_rgba16`, `to_packed`, `as_packed`, `into_raw`, `crop`, `with_delay`, `with_color_signal`, `with_palette_rgba` / `with_palette` / `with_palette_alpha`, `frame`, `params`, `into_video_frame`. Layer record (see *Layers*): `page` / `set_page` / `with_page` / `with_offset` / `offset` / `canvas_size` / `is_full_canvas`, `dispose` / `with_dispose`, `blend` / `with_blend`, `ticks_per_second` / `delay_ticks` / `with_delay_ticks`. Container string metadata (see *Metadata*): `container_metadata` / `container_metadata_value(key)` / `set_container_metadata` / `with_container_metadata`, `loop_count` / `with_loop_count` / `set_loop_count`. Metadata: `frame_blobs`, `stream_blobs`, `blobs`, `blob(&kind)`, `blobs_of(&kind)`, `icc`, `exif`, `xmp`, `iptc`, `has_metadata`, `with_blob(s)` / `set_blobs` / `push_blob` / `with_stream_blobs` / `take_blobs` / `retain_blobs` / `strip_metadata` / `without_metadata`. |
 | `Image::from_rgb8` / `from_rgba8` / `from_indexed` / `from_raw` / `from_planes` / `from_video_frame` | Fallible constructors: geometry, plane count, stride and length are validated; `from_indexed` takes RGBA palette entries. |
 | `encode(&ctx, &Image, "png", &SaveOptions)` / `encode_frames(&ctx, &[Image], ..)` / `save(&ctx, &Image, path, ..)` | Encoder + muxer by container name or extension; see *Format resolution*, *Pixel-format ladder* and *Geometry*. |
@@ -18,11 +18,11 @@
 | `encoder_options(&ctx, format, &SaveOptions)` | The option schema of the encoder `encode` would use (names for `SaveOptions::with_option`). |
 | `support(&ctx, format)` → `FormatSupport` / `can_open(&ctx, format)` / `codec_only_formats(&ctx, names)` | The registry's answer for a name or extension without touching a file: `container()`, `has_demuxer()` / `has_muxer()` / `has_decoder()` / `has_encoder()`, `can_open()` / `can_save()`, `is_codec_only()` / `is_unknown()`. |
 | `can_encode(&ctx, format)` / `resolve_target(&ctx, format, &SaveOptions)` | "Will this save?" before decoding: `can_encode` is a yes / no; `resolve_target` returns the `EncodeTarget` (`format()`, `container()` / `is_codec_only()`, `codec()`, `accepted_pixel_formats()`, `options()`, `ladder(src, &opts)` / `ladder_for(&image, &opts)`, `metadata_support()`, `metadata_keys_dropped(&ctx, keys)`) or the error `encode` would return before looking at a picture. |
-| `OpenOptions` | `execution` (`with_execution_context(ctx)` / `with_threads(n)` / `serial()`, see *Execution budget*), `max_frames`, `ext_hint`, `decoder_options`, `max_pixels`, `allow_containers` / `deny_containers` / `allow_codecs` / `deny_codecs`, `strip_metadata` / `strip_blobs` (`without_metadata()`, `with_stripped_blobs(kinds)`), `pixel_format` (`with_pixel_format(f)`: convert every picture after decoding; default keeps the decoder's layout). |
+| `OpenOptions` | `execution` (`with_execution_context(ctx)` / `with_threads(n)` / `serial()`, see *Execution budget*), `max_frames`, `ext_hint`, `decoder_options`, `max_pixels`, `allow_containers` / `deny_containers` / `allow_codecs` / `deny_codecs`, `strip_metadata` / `strip_blobs` (`without_metadata()`, `with_stripped_blobs(kinds)`), `pixel_format` (`with_pixel_format(f)`: convert every picture after decoding; default keeps the decoder's layout), `layers` (`with_layers(true)`: an animation as its stored layers instead of composited canvases; see *Layers*). |
 | `SaveOptions` | `execution` (`with_execution_context(ctx)` / `with_threads(n)` / `serial()`), `loop_count` (`with_loop_count(plays)`, see *Layers*), `quality`, `pixel_format`, `codec`, `options`, `time_base`, `default_delay`, `blobs` (`with_blob(s)`), `strip_metadata` / `strip_blobs` (`without_metadata()`, `with_stripped_blobs(kinds)`), `container_metadata` (`with_container_metadata(pairs)` / `with_container_metadata_entry(k, v)`), `strip_metadata_keys` (`with_stripped_metadata_keys(keys)`), `strict_metadata` (`with_strict_metadata(true)`). |
 | `Page` / `Dispose` / `Blend` | The per-frame layer record (`#[non_exhaustive]`; `Page::new(w, h).with_offset(x, y)`). |
 | `layers::*` | Format-independent layer operations: `coalesce`, `apply_disposal`, `compare_any` / `deconstruct`, `compare_clear`, `compare_overlay`, `optimize`, `optimize_frame`, `optimize_plus`, `optimize_transparency`, `remove_dups`, `remove_zero`, `flatten`, `mosaic`, `merge`, `trim_bounds`, `composite_layers`; the exact optimiser `optimize_layers` (`OptimizeOptions`); list edits `append`, `reset_page`, `repage`, `set_canvas`, `translate`, `trim`, `trim_to`, `clip_to_canvas`, `set_delay`, `set_delay_ticks`, `scale_delays`, `total_delay`, `set_loop_count`, `select`, `reverse`; `LayerSequence` (frames + canvas, background, loop count); `_with` variants take `LayerOptions` (background, `BackgroundRule`, thread budget); `layers(frames, LayerMethod, &opts)` dispatches. See *Layers*. |
-| `LayerRecord`, `encodes_layers`, `Encoded::layered`, `BACKGROUND_COLOR_KEY` | How layers travel through the registry: the per-frame `image-layer` record and the `background_color` metadata key. See *Layers*, *Through the registry*. |
+| `LayerRecord`, `opens_layers`, `encodes_layers`, `Encoded::layered`, `BACKGROUND_COLOR_KEY` | How layers travel through the registry: the decoder option `layers`, the per-frame `image-layer` record and the `background_color` metadata key. See *Layers*, *Through the registry*. |
 | `BlobKind` / `MetadataBlob` / `MetadataSupport` | The framework's blob types, re-exported; `MetadataSupport` is what `EncodeTarget::metadata_support()` answers. |
 | `ImageError` (`Error`) | `#[non_exhaustive]`: see *Errors*. |
 
@@ -463,18 +463,48 @@ header):
 | `dispose()` → `Dispose` | `Unspecified` / `None` / `Background` / `Previous`: what happens to the rectangle once the delay is over (GIF codes 0–3: `Dispose::from_gif_code`). `Previous` on the first frame restores the initial canvas, i.e. the background (the APNG rule). | `Unspecified` (acts as `None`) |
 | `blend()` → `Blend` | `Over` (non-premultiplied OVER, RFC 9649 §2.7.1.1) or `Source` (replace the rectangle, alpha included). | `Over`; decoded pictures are `Source` (see below) |
 | `delay()`, `delay_ticks()` at `ticks_per_second()` | The delay, and the same in ticks: the rate set by `with_delay_ticks(t, tps)`, else the stream time base when it is a whole number of ticks per second (GIF 100, WebP 1000), else 100. | — |
-| `ImageFile::loop_count()` | Plays, `0` = forever: APNG `num_plays`, WebP Loop Count, JPEG XL `num_loops` as stated; a GIF's NETSCAPE2.0 count of repeats `n` reads `n + 1`. `None` when the file states none. | — |
+| `ImageFile::loop_count()` | Plays, `0` = forever — the demuxer's `loop_count` pair, which counts plays in every format crate: APNG `num_plays`, WebP Loop Count, JPEG XL `num_loops` as stored; a GIF's NETSCAPE2.0 field counts the repeats after the first pass and is reported as `n + 1`. `None` when the file states none (such a GIF plays once). | — |
 
-`SaveOptions::with_loop_count(plays)` writes it back in each format's
-unit (GIF: `plays − 1`, one play = no looping block, `0` = forever) as
-the `loop_count` option of the encoder (when its schema declares one)
-and of the muxer's stream.
+`SaveOptions::with_loop_count(plays)` writes it back as the
+`loop_count` option of the encoder (when its schema declares one) and
+of the muxer's stream, in the unit of that option: plays, except for a
+GIF, whose option is the file's own field (`plays − 1`; one play = `-1`,
+no looping block; `0` = forever).
 
-A decoder that composites its animation hands out full canvases: such
-frames are at `+0+0` with `Blend::Source` (each replaces the canvas). A
-decoder that hands out layers attaches the layer record (*Through the
-registry*) and the frames come out as layers. Built or edited lists set
-the record per frame.
+**Which `oxideav-gif`.** The gateway never links a format crate, so it
+meets whatever version the application registered. Up to 0.0.17
+`oxideav-gif` reported the NETSCAPE2.0 field raw under `loop_count`
+(repeats); after it, plays. The two are told apart in the registry:
+the release that changed the pair is the one whose decoder declares the
+`layers` option. For a `gif` file with a finite count the gateway asks
+whether a registered decoder of the stream's codec declares it — yes:
+the pair is plays; no: the pair is repeats and gets the `+ 1`. So
+`ImageFile::loop_count()` is plays with either (the raw pair is still
+what `ImageFile::metadata()` shows). On the way out the gateway uses
+the `loop_count` *option*, not the muxer's `loop_count` metadata pair,
+because the option kept one meaning across those versions; the pair is
+never handed to `Muxer::set_metadata`.
+
+**Composited or layered.** By default a file opens as it is displayed:
+the format crates composite their animations and every frame comes out
+as the whole canvas, at `+0+0` with `Blend::Source` (it replaces the
+canvas) — ready to show, and a valid layer list. With
+`OpenOptions::with_layers(true)` the gateway creates every decoder
+whose option schema declares a `layers` option with `layers=true`: the
+frames then come out as the file's own rectangles, each with its
+offset, disposal and blending (the layer record, *Through the
+registry*), and nothing is composited. A decoder that declares no such
+option is created as always and its file opens composited; the flag is
+never an error. `opens_layers(ctx, format)` answers beforehand, a
+`layers` entry in `OpenOptions::decoder_options` wins over the flag,
+and `LayerSequence::open` / `LayerSequence::decode` are the layered
+open as a sequence. Built or edited lists set the fields per frame.
+
+Layered and composited opens of one file state the same canvas, loop
+count and background and play the same pictures (`coalesce` of the
+layers = the composited frames, on the file's `canvas_background()`);
+they differ in what a frame is. The pixel budget counts what is
+decoded: each layer's own size, or each canvas.
 
 #### The sequence
 
@@ -482,8 +512,11 @@ the record per frame.
 what the animation states once — canvas size, background colour
 (straight 16-bit RGBA, transparent black by default) and loop count.
 `LayerSequence::new(frames)` takes the canvas and loop count from the
-first frame; `from_file(&file)` also reads the file's loop count and
-background. Every frame is put on the sequence's canvas. `coalesce`,
+first frame; `from_file(&file)` (= `ImageFile::layers()`) reads the
+file's loop count and the background its canvas is composited on;
+`LayerSequence::open(ctx, path, &opts)` / `decode(ctx, bytes, &opts)`
+open a file as its stored layers and return the sequence. Every frame
+is put on the sequence's canvas. `coalesce`,
 `optimize`, `deconstruct`, `flatten`, `mosaic`, `merge`, `remove_dups`,
 `select`, `reverse`, `scale_delays`, `with_delay` are the operations
 below run with the sequence's background, as are `optimize_frame`,
@@ -497,7 +530,30 @@ below run with the sequence's background, as are `optimize_frame`,
 What an animation states once is held once. An opened file answers
 `ImageFile::canvas_size()`, `loop_count()` and `background()` from the
 stream parameters and the container metadata, and `ImageFile::layers()`
-is the sequence. Per frame there is only what varies per frame: the
+is the sequence.
+
+**The background colour and the canvas.** `ImageFile::background()` is
+the colour the file states (`background_color`: the GIF Background
+Color Index entry, the WebP `ANIM` Background Color, PNG `bKGD`).
+`ImageFile::canvas_background()` is the colour the canvas starts as and
+`Dispose::Background` restores, which is what a sequence made from the
+file composites on:
+
+- GIF, WebP: the stated colour. For a GIF that is what `oxideav-gif`'s
+  compositor and `ffmpeg` show after a "restore to background"
+  disposal; ImageMagick shows the area transparent. The gateway keeps
+  the format crate's reading, so `coalesce` of a layered open equals
+  the composited open; `file.layers()?.with_background_rgba8([0; 4])`
+  composites the ImageMagick way.
+- PNG: none. `bKGD` is a suggestion for a viewer that cannot show
+  transparency; an APNG canvas starts as, and is cleared to,
+  transparent black whatever the chunk says. The colour is still
+  reported by `background()`, carried by the pictures' container
+  metadata and written back as `bKGD` on a save.
+
+`LayerSequence::new(frames)` cannot know where its frames came from and
+takes a `background_color` pair of the first frame as the background:
+for frames of an opened PNG use `from_file`, or reset it. Per frame there is only what varies per frame: the
 offset, the picture's own size, the delay, the disposal and the
 blending. (`Image::page()` also reports the canvas size and
 `Image::loop_count()` the play count so that a bare `&[Image]` list can
@@ -645,10 +701,10 @@ carriers; nothing here is specific to a format.
 | Field | Read by `open` from | Written by `encode_frames` / `LayerSequence::encode` to |
 |---|---|---|
 | Canvas size | the stream's `CodecParameters` `width` × `height` | the encoder's and the muxer's stream `width` × `height` |
-| Loop count | `Demuxer::metadata` key `loop_count` (plays, `0` = forever) | the `loop_count` option of the encoder (when its schema declares one) and of the muxer's stream parameters; the key is not repeated in `Muxer::set_metadata` |
-| Background colour | `Demuxer::metadata` key `background_color` (`BACKGROUND_COLOR_KEY`): straight RGBA in hexadecimal, `#rrggbbaa` or `#rrrrggggbbbbaaaa`, `#rrggbb` read as opaque (`parse_background` / `format_background`) | `Muxer::set_metadata` key `background_color`, when the muxer carries it (`Muxer::carries_metadata_key`; else it is listed in `Encoded::metadata_dropped`). `LayerSequence::encode` adds it for a background other than transparent black |
+| Loop count | `Demuxer::metadata` key `loop_count` (plays, `0` = forever; repeats from an `oxideav-gif` up to 0.0.17, recognised and converted — *Layers*) | the `loop_count` option of the encoder (when its schema declares one) and of the muxer's stream parameters, in the option's unit (plays; a GIF's is repeats); the key is not repeated in `Muxer::set_metadata` |
+| Background colour | `Demuxer::metadata` key `background_color` (`BACKGROUND_COLOR_KEY`): straight RGBA in hexadecimal, `#rrggbbaa` or `#rrrrggggbbbbaaaa`, `#rrggbb` read as opaque (`parse_background` / `format_background`); used as the canvas fill except for PNG | `Muxer::set_metadata` key `background_color`, when the muxer carries it (`Muxer::carries_metadata_key`; else it is listed in `Encoded::metadata_dropped`). `LayerSequence::encode` adds it for a background other than transparent black |
 | Delay | the packet's `duration` in the stream time base (*Timing*) | each packet's `pts` / `dts` / `duration` |
-| Rectangle, disposal, blending | the frame's metadata blob of kind `image-layer` (`LayerRecord`) | a frame blob of kind `image-layer` on every frame, for an encoder whose `CodecCapabilities::embedded_blob_kinds` lists the kind; its canvas words are `0` — the canvas is the stream's size and is stated there only (`LayerRecord::on_stream_canvas`) |
+| Rectangle, disposal, blending | the frame's metadata blob of kind `image-layer` (`LayerRecord`), which a decoder attaches when created with its `layers` option (`OpenOptions::with_layers(true)` sets it where the decoder's option schema declares it) | a frame blob of kind `image-layer` on every frame, for an encoder whose `CodecCapabilities::embedded_blob_kinds` lists the kind; its canvas words are `0` — the canvas is the stream's size and is stated there only (`LayerRecord::on_stream_canvas`) |
 
 `LayerRecord` is 28 bytes, little-endian: version `1`; disposal (`0`
 unspecified, `1` none, `2` background, `3` previous); blending (`0`
@@ -656,8 +712,11 @@ over, `1` source); a zero byte; canvas width and height (`u32`, `0` =
 the stream's); offset x and y (`i32`); the picture's own width and
 height (`u32`).
 
-- **Reading.** A frame with the record is a layer of its stream's
-  canvas: its planes hold the record's `width × height` (checked), and
+- **Reading.** `OpenOptions::layers` puts `layers=true` in the
+  parameters of each decoder implementation that declares the option
+  (per candidate, like `threads`: a fallback implementation without it
+  is created without it). A frame with the record is a layer of its
+  stream's canvas: its planes hold the record's `width × height` (checked), and
   the picture gets the record's page, disposal and blending. The record
   is consumed — it does not stay among the picture's blobs. The pixel
   budget counts the layer's own size. A record that does not parse is
@@ -677,21 +736,42 @@ rectangles in the file, and the file opens to the same layers. Which
 disposals and blends a format can store is not declared anywhere in the
 framework; restrict `OptimizeOptions` to the target's.
 
-Today no format crate attaches or declares the record, so through the
-real registry every animated format still opens composited and is
-written as full canvases:
+What the format crates do with it (their masters after gif 0.0.17,
+png 0.1.16, webp 0.4.0; an older registration opens composited and is
+written as full canvases, as before):
 
-| Format | Loop count read / written | Page offset, dispose, blend per frame |
-|---|---|---|
-| GIF (`oxideav-gif`) | read (`loop_count`) / written (`loop_count` encoder + muxer option) | not surfaced: the decoder composites; the muxer writes full frames |
-| APNG (`oxideav-png`) | read / not written | not surfaced: composited; full frames written |
-| Animated WebP (`oxideav-webp`) | read / written (`loop_count` muxer option) | not surfaced: composited |
-| JPEG XL (`oxideav-jpegxl`) | read / not written | not surfaced |
-| HEIF / AVIF sequences | not surfaced | not applicable (samples are whole pictures) |
+| Format | Loop count read / written | Layers read (`layers` option) | Layers written (record) | Background colour |
+|---|---|---|---|---|
+| GIF (`oxideav-gif`) | plays / the `loop_count` option, repeats | each §20 image: rectangle, disposal `0`–`3`, always `Over`; `Rgba` | rectangle and disposal as given; `Source` is written as `Over` (GIF has no replace: the same picture unless the layer has transparent pixels over painted canvas); alpha is 1-bit | read and written (Background Color Index); the canvas fill |
+| APNG (`oxideav-png`) | plays / the `loop_count` option, plays | each `fcTL` rectangle: `dispose_op`, `blend_op` | `fcTL` rectangle, `dispose_op`, `blend_op`; `Unspecified` is written as none | `bKGD` read and written; not the canvas fill |
+| Animated WebP (`oxideav-webp`) | plays / the `loop_count` option, plays | each `ANMF` rectangle (even offsets): blend bit, disposal none / background; `Rgba` | `ANMF`; an odd offset or disposal `Previous` is written as the frame that plays the same | read and written (`ANIM`); the canvas fill |
+| JPEG XL (`oxideav-jpegxl`) | read / not written | not yet: composited | not yet: full canvases | — |
+| HEIF / AVIF sequences | not surfaced | not applicable (samples are whole pictures) | not applicable | — |
 
-The per-crate work is in the round report: a decoder mode that emits
-layers with the record, an encoder that declares and writes it, and the
-`background_color` key on demuxers and muxers whose format has one.
+A frame outside its canvas never reaches an encoder (`clip_to_canvas`
+runs first). What a format cannot store is not declared anywhere in the
+framework: where the table says a field is approximated, restrict
+`OptimizeOptions` to the target's disposals and blends
+(`with_blend_source(false)` for GIF, `with_dispose_previous(false)` for
+WebP) and the file holds exactly the optimiser's frames.
+
+Checked once against the three crates' masters with a scratch program
+outside this repository (the gateway has no format dependency; the
+permanent tests belong in the umbrella's `oxideav-tests`, listed in
+*Testing*): a four-layer 32×24 animation with every disposal each
+format has is written as layers by all three, reopens with
+`with_layers(true)` to the same rectangles, offsets, disposals, blends
+and delays, re-encodes to the same bytes, and reads back 0 / 1 / 3
+plays as written (one play of a GIF: no looping block, `None`).
+ImageMagick 7 reports the same geometry, disposal, delays and
+iterations for the GIF and WebP files, and an ImageMagick GIF
+(`-loop 3`, disposals background and previous) opens to the layers
+`magick identify` lists, with 3 plays. `coalesce` of the layered open
+equals the composited open for GIF and WebP. For an APNG without an
+alpha channel they differ in one way: `oxideav-png`'s composited frames
+are `Rgb24`, so an area cleared by `dispose_op` background comes out
+opaque black, where the layers composite to transparent black (the
+APNG rule).
 
 On the GIFs whose decoded frames equal `magick anim.gif -coalesce` (12
 of 18), `optimize` of them matches `magick anim.gif -layers optimize`
@@ -702,7 +782,8 @@ its own `-coalesce`). Five differ before any layer operation, in how
 `oxideav-gif` paints what no frame covers (transparent; `magick` uses
 the background colour) and what `Background` disposal restores (the
 background colour; `magick` clears to transparent); one has a frame
-running off the logical screen, which `oxideav-gif` refuses.
+running off the logical screen, which `oxideav-gif` refuses. (Those
+figures are from the composited open of `oxideav-gif` 0.0.17.)
 
 #### Speed
 
@@ -759,11 +840,18 @@ encode is taken for lists of more than one frame only.
 | Case (1920×1080 `Rgba` unless noted) | Time | Allocations | Bytes asked for |
 |---|---|---|---|
 | open + decode | 448 µs | 43 | 33 446 992 |
+| open + decode, default, before → after `OpenOptions::layers` was added (interleaved runs) | 462–473 → 462–482 µs | 43 → 43 | 33 446 992 → 33 447 000 |
+| open + decode, `with_layers(true)` on a decoder without the option | as above | 43 | 33 447 000 |
 | encode, before | 679 µs | 194 | 49 774 112 |
 | encode, now | 680–730 µs (run-to-run spread) | 87 | 49 773 458 |
-| open + decode, 64×64 | 2.7–3.2 µs | 43 | 334 928 |
+| open + decode, 64×64 (before → now, interleaved runs) | 3.19–3.37 → 3.14–3.28 µs | 43 → 43 | 334 928 → 334 936 |
 | encode, 64×64, before → now | 8.4 → 7.9 µs | 194 → 87 | 106 016 → 105 362 |
 | encode, `Yuv420P`, before → now | 290–310 µs | 182 → 92 | 21 780 456 → 21 779 938 |
+
+The layered open costs the default open nothing: the flag is one
+boolean in the decoder recipe (the 8 bytes above), the option is set
+only on a decoder that declares it, and the loop-count rule consults
+the registry only for a `gif` file that states a finite count.
 
 The 107 allocations an encode lost were the pixel-format ladder
 formatting every candidate layout's name into a `String` several times
@@ -797,11 +885,18 @@ canvas, all alpha values, 8-bit / 16-bit / float, coloured backgrounds
 under both rules, every restriction of the optimiser, thread budgets),
 OVER against its definition in exact rational arithmetic, a mock
 layered format (`OXLY`: container, a codec that declares the layer
-record and one that does not) for the registry round trips — layers
+record and one that does not; its decoder composites by default and
+hands out the stored rectangles under the `layers` option, as the
+format crates do, and it is also registered under the names `gif` —
+reporting its loop field as plays, and raw as `oxideav-gif` did up to
+0.0.17 — and `png`) for the registry round trips — layers
 written and read back byte for byte, coalesce → optimise → write
 keeping the rectangles, canvas / loop count / background carried, a
 malformed record refused, the pixel budget counting layers at their
-own size — the list edits, a sweep that runs when the `magick` executable
+own size and canvases at theirs, the default open composited and the
+layered open asking for the option, a decoder without the option, the
+caller's own `layers` option, plays read and written with both GIF
+conventions, `bKGD` reported but not composited on — the list edits, a sweep that runs when the `magick` executable
 of the pinned version is on the path (60 random 1-bit-alpha layered
 lists: `coalesce` and `optimize_frame` 58 / 58 in geometry, disposal
 and pixels — the reader refuses two lists — `compare_any` 60 / 60,
@@ -818,6 +913,38 @@ encoder that refuses the event never receiving it), `support` /
 variant). The umbrella's `crates/oxideav-tests/tests/image_gateway*.rs`
 run the gateway over the real format crates through
 `oxideav_meta::register_all`.
+
+### Cross-crate tests (umbrella)
+
+The crate has no format dependency, in tests either, so what needs the
+real format crates is tested in the umbrella's `oxideav-tests`:
+
+- per format (`gif`, `png`, `webp`): a layered list → `encode_detailed`
+  reports `layered()`; `OpenOptions::with_layers(true)` reopens it to
+  the same rectangles, offsets, disposals, blends and delays; a second
+  encode of those frames gives the same bytes;
+- per format: the default open equals `coalesce` of the layered open on
+  `ImageFile::canvas_background()` (for PNG with an alpha layout, see
+  *Through the registry*), and `opens_layers` / `encodes_layers` are
+  `true`;
+- per format: `SaveOptions::with_loop_count(n)` for `0`, `1`, `2`,
+  `65 536` reads back as `n` plays (a GIF's one play: `None`), and a
+  reopened file re-encoded without a count keeps it;
+- GIF: a file with a NETSCAPE2.0 field of `2` reads 3 plays, the bytes
+  of the Looping block for `with_loop_count(3)` hold `2`;
+- `background_color`: written and read back by GIF and WebP and used
+  as the canvas fill; PNG `bKGD` read back by `background()`,
+  `canvas_background()` `None`, and still in the file after a re-encode;
+- cross-format: a GIF opened as layers and saved as APNG and as WebP
+  plays the same (`coalesce` equal on a transparent background);
+  `OptimizeOptions` restricted to the target (`with_blend_source(false)`
+  for GIF, `with_dispose_previous(false)` for WebP) round-trips the
+  optimiser's rectangles exactly;
+- `coalesce → optimize_layers → save → open layered`: the file's frame
+  areas are the optimiser's;
+- when `magick` is on the path: geometry, disposal, delay and
+  iterations of the written GIF / WebP as `magick identify` reports
+  them, and an ImageMagick-written layered GIF opened as layers.
 
 ## Survey: metadata and palette alpha across the image crates (round 476)
 
