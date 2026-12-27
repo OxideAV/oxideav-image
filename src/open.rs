@@ -17,7 +17,7 @@ use crate::image::ticks_to_duration;
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::layer::{LayerRecord, Page};
-use crate::select::{DecoderRecipe, HardwarePolicy, StreamDecoder};
+use crate::select::{DecoderRecipe, HardwarePolicy, LAYERS_OPTION, StreamDecoder};
 
 /// What a file decoded to: the container that matched, its metadata and
 /// every picture (one for a still; the frames of an animation, burst,
@@ -31,6 +31,9 @@ pub struct ImageFile {
     /// pictures of each stream.
     streams: Vec<Arc<CodecParameters>>,
     images: Vec<Image>,
+    /// The `loop_count` pair as plays, resolved when the file was
+    /// opened.
+    plays: Option<u32>,
 }
 
 impl ImageFile {
@@ -47,30 +50,23 @@ impl ImageFile {
         &self.metadata
     }
 
-    /// The animation's loop count as the container states it (`0` =
-    /// loop forever), from the demuxer's `("loop_count", n)` metadata
-    /// pair (GIF NETSCAPE2.0 / ANIMEXTS1.0 *Looping* sub-block, APNG
-    /// `acTL` `num_plays`, WebP `ANIM` Loop Count, JPEG XL `num_loops`);
+    /// The animation's loop count as the container states it: the
+    /// number of plays, `0` = forever (what `Imagick::getImageIterations`
+    /// reports), from the demuxer's `("loop_count", n)` metadata pair;
     /// `None` when the file states none (a GIF without a looping block
     /// plays once).
     ///
-    /// The count is the number of plays, as `Imagick::getImageIterations`
-    /// reports it: APNG `num_plays`, WebP Loop Count (RFC 9649 §2.7.2:
-    /// "Loop Count - 1" repetitions) and JPEG XL `num_loops` pass
-    /// through; a GIF's NETSCAPE2.0 field counts the repeats *after* the
-    /// first pass (`docs/image/gif/netscape2.0-loop-extension.md`), so
-    /// `n` reads as `n + 1` plays (`0` stays forever).
+    /// The pair counts plays in every format crate: APNG `acTL`
+    /// `num_plays`, WebP `ANIM` Loop Count and JPEG XL `num_loops` as
+    /// stored, and a GIF's NETSCAPE2.0 field — which counts the repeats
+    /// *after* the first pass (`docs/image/gif/netscape2.0-loop-extension.md`)
+    /// — as `n + 1`. `oxideav-gif` up to 0.0.17 reported that field as
+    /// it is; such a registration is recognised (its decoder declares
+    /// no `layers` option, which arrived together with the plays
+    /// convention) and the `+ 1` is applied here, so the answer is the
+    /// same with either.
     pub fn loop_count(&self) -> Option<u32> {
-        let raw: u32 = self
-            .metadata
-            .iter()
-            .find(|(k, _)| k == "loop_count")
-            .and_then(|(_, v)| v.trim().parse().ok())?;
-        Some(if self.container == "gif" && raw > 0 {
-            raw.saturating_add(1)
-        } else {
-            raw
-        })
+        self.plays
     }
 
     /// The animation's canvas, `(width, height)`: the size of the
@@ -81,11 +77,13 @@ impl ImageFile {
         self.primary().canvas_size()
     }
 
-    /// The animation's background colour as the container states it,
-    /// straight 16-bit RGBA: the demuxer's
+    /// The background colour the container states, straight 16-bit
+    /// RGBA: the demuxer's
     /// [`BACKGROUND_COLOR_KEY`](crate::BACKGROUND_COLOR_KEY) metadata
-    /// pair. `None` when the file states none or the value does not
-    /// parse.
+    /// pair (GIF Background Color Index, WebP `ANIM` Background Color,
+    /// PNG `bKGD`). `None` when the file states none or the value does
+    /// not parse. Whether an animation is composited on it is
+    /// [`canvas_background`](Self::canvas_background).
     pub fn background(&self) -> Option<[u16; 4]> {
         self.metadata
             .iter()
@@ -93,11 +91,34 @@ impl ImageFile {
             .and_then(|(_, v)| crate::layer::parse_background(v))
     }
 
+    /// The colour an animation's canvas starts as and a
+    /// [`Dispose::Background`](crate::Dispose::Background) frame leaves
+    /// behind: [`background`](Self::background), except for PNG, where
+    /// `bKGD` is a suggestion to a viewer that cannot show transparency
+    /// and an APNG canvas is cleared to transparent black whatever the
+    /// chunk says (`None` for containers `png` / `apng`).
+    ///
+    /// For a GIF this is the Background Color Index entry — what
+    /// `oxideav-gif`'s own compositor and `ffmpeg` restore to after a
+    /// "restore to background" disposal; ImageMagick shows the area
+    /// transparent instead. To composite the ImageMagick way, give the
+    /// sequence a transparent background
+    /// (`file.layers()?.with_background_rgba8([0; 4])`).
+    pub fn canvas_background(&self) -> Option<[u16; 4]> {
+        if matches!(self.container.as_str(), "png" | "apng") {
+            return None;
+        }
+        self.background()
+    }
+
     /// The file as a layer sequence: its frames with the canvas, loop
     /// count and background stated once
     /// ([`LayerSequence::from_file`](crate::LayerSequence::from_file)).
     /// The frames are cloned (their pixels are copied); the file's
-    /// own pictures are untouched.
+    /// own pictures are untouched. The frames are the file's own
+    /// rectangles when it was opened with [`OpenOptions::layers`] and
+    /// its decoder offers them; else they are the composited canvases
+    /// (the sequence plays the same either way).
     pub fn layers(&self) -> Result<crate::LayerSequence> {
         crate::LayerSequence::from_file(self)
     }
@@ -325,9 +346,29 @@ pub struct OpenOptions {
     /// order candidates are tried in, the fallback rule and the error
     /// reported when all of them fail.
     pub hardware: HardwarePolicy,
+    /// Open an animation as its stored layers instead of composited
+    /// canvases: every decoder whose option schema declares a `layers`
+    /// option is created with it on, and hands out each frame as the
+    /// file's own rectangle — with its offset on the canvas, disposal
+    /// and blending ([`Image::page`], [`Image::dispose`],
+    /// [`Image::blend`]) — rather than the canvas as displayed. A
+    /// decoder that declares no such option decodes as it always does
+    /// (full canvases, which are a valid layer list too), so the flag
+    /// never fails an open; [`opens_layers`] answers beforehand.
+    ///
+    /// Default `false`: pictures come out as displayed, ready to show.
+    /// A `layers` entry in `decoder_options` wins over this flag.
+    pub layers: bool,
 }
 
 impl OpenOptions {
+    /// Open animations as their stored layers (see the `layers`
+    /// field).
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
+    }
+
     /// Choose the part hardware decoders play (see the `hardware`
     /// field).
     pub fn with_hardware(mut self, policy: HardwarePolicy) -> Self {
@@ -670,6 +711,8 @@ pub fn decode_reader(
                 // the decoder declares one and the caller set none.
                 threads: (!opts.decoder_options.iter().any(|(k, _)| k == "threads"))
                     .then(|| execution.threads.to_string()),
+                layers: opts.layers
+                    && !opts.decoder_options.iter().any(|(k, _)| k == LAYERS_OPTION),
                 execution: execution.clone(),
             };
             match StreamDecoder::open(&ctx.codecs, recipe, opts.hardware) {
@@ -765,17 +808,18 @@ pub fn decode_reader(
         });
     }
     resolve_delays(&mut images, streams.len());
+    let plays = plays_of(ctx, &container, &metadata, &streams);
     let mut file = ImageFile {
         container,
         metadata,
         streams: shared,
         images,
+        plays,
     };
     // Every picture carries the file's string metadata (one shared
     // copy) and its loop count, so an encode of the pictures writes
     // them back without the caller threading the file through.
     let text = Arc::new(file.metadata.clone());
-    let plays = file.loop_count();
     for img in &mut file.images {
         img.set_container_metadata_shared(text.clone());
         img.set_loop_count(plays);
@@ -791,6 +835,49 @@ pub fn decode_reader(
         }
     }
     Ok(file)
+}
+
+/// The demuxer's `loop_count` pair as plays (`0` = forever).
+///
+/// The pair counts plays in every format crate. `oxideav-gif` up to
+/// 0.0.17 reported the NETSCAPE2.0 field as stored — the repeats after
+/// the first pass — and an application may register that version: it
+/// is told apart by its decoder, which declares no `layers` option
+/// (the option and the plays convention arrived in one release), and
+/// its count gets the `+ 1` here. The registry is asked only for a
+/// `gif` file that states a finite count.
+fn plays_of(
+    ctx: &RuntimeContext,
+    container: &str,
+    metadata: &[(String, String)],
+    streams: &[StreamInfo],
+) -> Option<u32> {
+    let raw: u32 = metadata
+        .iter()
+        .find(|(k, _)| k == "loop_count")
+        .and_then(|(_, v)| v.trim().parse().ok())?;
+    let repeats = raw > 0
+        && container == "gif"
+        && !streams.iter().any(|s| {
+            crate::select::any_decoder_declares(&ctx.codecs, &s.params.codec_id, LAYERS_OPTION)
+        });
+    Some(if repeats { raw.saturating_add(1) } else { raw })
+}
+
+/// Whether [`OpenOptions::layers`] opens `format` (a container name or
+/// file extension) as stored layers: a decoder registered for the
+/// container's codec declares the `layers` option. `false` for a
+/// format whose decoder always composites, and for a name nothing
+/// claims; the codec a particular file carries is known only once it
+/// is opened.
+pub fn opens_layers(ctx: &RuntimeContext, format: &str) -> bool {
+    let support = crate::save::support(ctx, format);
+    let Some(container) = support.container() else {
+        return false;
+    };
+    crate::save::container_codecs(ctx, container, support.format())
+        .iter()
+        .any(|id| crate::select::any_decoder_declares(&ctx.codecs, id, LAYERS_OPTION))
 }
 
 /// A stream's parameters with its decoder's report merged in, and the
@@ -936,8 +1023,9 @@ fn drain(
                     )));
                 }
                 let index = images.len();
-                // A decoded picture is the whole canvas as displayed (the
-                // format crates composite their animations): drawn onto a
+                // Without a record a decoded picture is the whole canvas
+                // as displayed (the format crates composite their
+                // animations unless asked for layers): drawn onto a
                 // canvas it replaces what was there.
                 // The planes must hold the shape the stream parameters
                 // state: a decoder that changed shape without saying so

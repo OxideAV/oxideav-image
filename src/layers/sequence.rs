@@ -35,7 +35,11 @@ impl LayerSequence {
     /// frame's ([`Image::canvas_size`]); the loop count is the first
     /// frame's ([`Image::loop_count`]); the background is the
     /// `background_color` entry of the first frame's container
-    /// metadata when it has one, else transparent black.
+    /// metadata when it has one, else transparent black. (Frames taken
+    /// from an opened PNG carry the file's `bKGD` under that key, which
+    /// is not what an APNG is composited on: prefer
+    /// [`from_file`](Self::from_file) / [`ImageFile::layers`], or reset
+    /// it with [`with_background_rgba8`](Self::with_background_rgba8).)
     pub fn new(frames: Vec<Image>) -> Result<Self> {
         let first = frames
             .first()
@@ -56,14 +60,36 @@ impl LayerSequence {
     }
 
     /// The sequence an opened file holds: its frames, its loop count
-    /// and the `background_color` entry of its metadata.
+    /// and the background its canvas is composited on
+    /// ([`ImageFile::canvas_background`]: the file's `background_color`
+    /// entry, except for an APNG, whose canvas is transparent black
+    /// whatever `bKGD` says), else transparent black.
+    ///
+    /// Open the file with [`crate::OpenOptions::layers`] to get its own
+    /// rectangles; a default open gives the composited canvases, which
+    /// play the same.
     pub fn from_file(file: &ImageFile) -> Result<Self> {
         let mut seq = Self::new(file.frames().to_vec())?;
         seq.loop_count = file.loop_count();
-        if let Some(bg) = file.background() {
-            seq.background = bg;
-        }
+        seq.background = file.canvas_background().unwrap_or([0; 4]);
         Ok(seq)
+    }
+
+    /// Open `path` as its stored layers ([`crate::OpenOptions::layers`]
+    /// on top of `opts`) and return the sequence.
+    pub fn open(
+        ctx: &RuntimeContext,
+        path: impl AsRef<std::path::Path>,
+        opts: &crate::OpenOptions,
+    ) -> Result<Self> {
+        let opts = opts.clone().with_layers(true);
+        Self::from_file(&crate::open_with(ctx, path, &opts)?)
+    }
+
+    /// [`open`](Self::open) for an in-memory file.
+    pub fn decode(ctx: &RuntimeContext, bytes: Vec<u8>, opts: &crate::OpenOptions) -> Result<Self> {
+        let opts = opts.clone().with_layers(true);
+        Self::from_file(&crate::decode_vec_with(ctx, bytes, &opts)?)
     }
 
     /// Every frame declared on the sequence's canvas, offsets kept.

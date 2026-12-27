@@ -201,7 +201,30 @@ pub(crate) struct DecoderRecipe {
     /// implementations whose schema declares one; `None` when the
     /// caller set the option.
     pub(crate) threads: Option<String>,
+    /// Ask for the stored layers of an animation: the `layers` option
+    /// ([`LAYERS_OPTION`]) is set on the implementations whose schema
+    /// declares it; the others decode as they always do.
+    pub(crate) layers: bool,
     pub(crate) execution: ExecutionContext,
+}
+
+/// The decoder option a format crate declares when its decoder can
+/// hand out an animation's frames as they are stored — sub-rectangles
+/// with the `image-layer` record — instead of composited canvases. A
+/// boolean, off by default.
+pub(crate) const LAYERS_OPTION: &str = "layers";
+
+/// Whether `imp`'s decoder option schema declares `name`.
+fn decoder_declares(imp: &CodecImplementation, name: &str) -> bool {
+    imp.decoder_options_schema
+        .is_some_and(|schema| schema.iter().any(|f| f.name == name))
+}
+
+/// Whether a decoder registered for `id` declares the option `name`.
+pub(crate) fn any_decoder_declares(reg: &CodecRegistry, id: &CodecId, name: &str) -> bool {
+    reg.implementations(id)
+        .iter()
+        .any(|i| i.make_decoder.is_some() && decoder_declares(i, name))
 }
 
 impl DecoderRecipe {
@@ -212,16 +235,25 @@ impl DecoderRecipe {
                 imp.caps.implementation
             )));
         };
-        let declares_threads = imp
-            .decoder_options_schema
-            .is_some_and(|schema| schema.iter().any(|f| f.name == "threads"));
-        let mut dec = match &self.threads {
-            Some(n) if declares_threads => {
-                let mut params = self.params.clone();
+        // The gateway's own knobs go to the implementations that
+        // declare them; without any the stream's parameters are used
+        // as they are.
+        let threads = self
+            .threads
+            .as_ref()
+            .filter(|_| decoder_declares(imp, "threads"));
+        let layers = self.layers && decoder_declares(imp, LAYERS_OPTION);
+        let mut dec = if threads.is_some() || layers {
+            let mut params = self.params.clone();
+            if let Some(n) = threads {
                 params.options = params.options.set("threads", n.clone());
-                factory(&params)?
             }
-            _ => factory(&self.params)?,
+            if layers {
+                params.options = params.options.set(LAYERS_OPTION, "true");
+            }
+            factory(&params)?
+        } else {
+            factory(&self.params)?
         };
         dec.set_execution_context(&self.execution);
         Ok(dec)

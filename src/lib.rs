@@ -91,7 +91,7 @@ pub use layer::{
 pub use layers::{LayerSequence, OptimizeOptions};
 pub use open::{
     ImageFile, OpenOptions, decode_bytes, decode_bytes_with, decode_reader, decode_vec,
-    decode_vec_with, open, open_with,
+    decode_vec_with, open, open_with, opens_layers,
 };
 pub use save::{
     DEFAULT_DELAY, EncodeTarget, Encoded, FormatSupport, MetadataSupport, SaveOptions, can_encode,

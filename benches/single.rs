@@ -7,7 +7,8 @@
 //! one call, the heap allocations of one call and the bytes they ask
 //! for. The layer model must leave all three where they were for a
 //! one-picture file: run it before and after a change to `open` /
-//! `encode` / `Image`.
+//! `encode` / `Image`. The "layers asked" case is the same open with
+//! `OpenOptions::layers` set, on a decoder that has no such option.
 //!
 //! `SINGLE_BENCH_RUNS` (default 9) sets the number of timed batches,
 //! `SINGLE_BENCH_ONLY=<substring>` runs the matching cases only.
@@ -16,7 +17,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use oxideav_image::{Image, PixelFormat, SaveOptions, decode_bytes, encode};
+use oxideav_image::{
+    Image, OpenOptions, PixelFormat, SaveOptions, decode_bytes, decode_bytes_with, encode,
+};
 
 #[path = "../src/fixture.rs"]
 #[allow(dead_code)]
@@ -116,6 +119,14 @@ fn main() {
         measure(&format!("open + decode, {name}"), runs, || {
             decode_bytes(&ctx, &bytes).expect("fixture opens")
         });
+        // The fixture's decoder declares no `layers` option: asking
+        // for layers must cost what not asking costs.
+        let layered = OpenOptions::new().with_layers(true);
+        measure(
+            &format!("open + decode, layers asked, {name}"),
+            runs,
+            || decode_bytes_with(&ctx, &bytes, &layered).expect("fixture opens"),
+        );
         measure(&format!("encode, {name}"), runs, || {
             encode(&ctx, &img, fixture::CONTAINER, &opts).expect("fixture encodes")
         });

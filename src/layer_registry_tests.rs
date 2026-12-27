@@ -4,8 +4,21 @@
 //! formats store — a canvas, a loop count, a background colour, and per
 //! frame a rectangle, a delay, a disposal and a blending — and speaks
 //! to the gateway only through the framework: stream parameters,
-//! `Demuxer::metadata` / `Muxer::set_metadata`, packet durations and
-//! the per-frame `image-layer` record.
+//! `Demuxer::metadata` / `Muxer::set_metadata`, packet durations, the
+//! decoder option `layers` and the per-frame `image-layer` record.
+//!
+//! Like the format crates, its decoder composites by default — every
+//! frame comes out as the canvas as displayed, without a record — and
+//! hands out the stored rectangles, each with its record, when created
+//! with `layers=true` (declared in its decoder option schema). A
+//! second registration ([`ctx_without_the_option`]) is the same format
+//! from a crate that offers no such option.
+//!
+//! The same files are also registered under the names `gif` and `png`
+//! ([`named_ctx`]) for the two rules the gateway keys on a container:
+//! a GIF's loop field, which counts repeats in the file and which
+//! `oxideav-gif` reported raw before it reported plays, and PNG's
+//! `bKGD`, which is not what an APNG canvas is cleared to.
 //!
 //! File layout (little-endian): `"OXLY" | canvas width u32 | height u32
 //! | loop count u32 (`u32::MAX` = none) | background present u8 |
@@ -17,16 +30,18 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
 use oxideav_core::{
-    CodecCapabilities, CodecId, CodecInfo, CodecParameters, CodecResolver, Decoder, Demuxer,
-    Encoder, Error as CoreError, Frame, MAX_PROBE_SCORE, MediaType, Muxer, Packet, PixelFormat,
-    ProbeData, ProbeScore, ReadSeek, Result as CoreResult, RuntimeContext, StreamInfo, TimeBase,
-    VideoFrame, VideoPlane, WriteSeek,
+    CodecCapabilities, CodecId, CodecInfo, CodecOptionsStruct, CodecParameters, CodecResolver,
+    Decoder, Demuxer, Encoder, Error as CoreError, Frame, MAX_PROBE_SCORE, MediaType, Muxer,
+    OptionField, OptionKind, OptionValue, Packet, PixelFormat, ProbeData, ProbeScore, ReadSeek,
+    Result as CoreResult, RuntimeContext, StreamInfo, TimeBase, VideoFrame, VideoPlane, WriteSeek,
+    parse_options,
 };
 
-use crate::layers::{self, LayerSequence, OptimizeOptions};
+use crate::layers::{self, LayerOptions, LayerSequence, OptimizeOptions};
 use crate::{
-    BACKGROUND_COLOR_KEY, Blend, Dispose, Image, LayerRecord, Page, SaveOptions, decode_vec,
-    encode_detailed, encode_frames, encodes_layers, format_background, parse_background,
+    BACKGROUND_COLOR_KEY, Blend, Dispose, Image, ImageFile, LayerRecord, OpenOptions, Page,
+    SaveOptions, decode_vec, decode_vec_with, encode_detailed, encode_frames, encodes_layers,
+    format_background, opens_layers, parse_background,
 };
 
 const MAGIC: &[u8; 4] = b"OXLY";
@@ -41,8 +56,39 @@ fn bad(what: &str) -> CoreError {
     CoreError::invalid(format!("oxly: {what}"))
 }
 
+/// The decoder options of the mock, as the format crates declare
+/// theirs: `layers`, a boolean, off by default.
+#[derive(Default)]
+struct OxlyDecOpts {
+    layers: bool,
+}
+
+impl CodecOptionsStruct for OxlyDecOpts {
+    const SCHEMA: &'static [OptionField] = &[OptionField {
+        name: "layers",
+        kind: OptionKind::Bool,
+        default: OptionValue::Bool(false),
+        help: "hand out the stored rectangles with their layer record instead of canvases",
+    }];
+
+    fn apply(&mut self, key: &str, value: &OptionValue) -> CoreResult<()> {
+        if key == "layers" {
+            self.layers = value.as_bool()?;
+        }
+        Ok(())
+    }
+}
+
 struct OxlyDecoder {
     id: CodecId,
+    /// The stream's canvas.
+    canvas: (u32, u32),
+    /// The file's background colour (the stream's `extradata`).
+    background: [u16; 4],
+    /// Hand out the stored rectangles instead of compositing.
+    layers: bool,
+    /// The layers so far, for the compositor.
+    seen: Vec<Image>,
     ready: Vec<VideoFrame>,
 }
 
@@ -60,16 +106,38 @@ impl Decoder for OxlyDecoder {
         if pixels.len() != layer.width as usize * layer.height as usize * 4 {
             return Err(bad("pixel count"));
         }
-        let frame = VideoFrame {
+        if self.layers {
+            // The rectangle as stored, saying where it goes.
+            let frame = VideoFrame {
+                pts: packet.pts,
+                planes: vec![VideoPlane {
+                    stride: layer.width as usize * 4,
+                    data: pixels.to_vec(),
+                }],
+            };
+            self.ready.push(frame.with_blob(layer.to_blob()));
+            return Ok(());
+        }
+        // The canvas as displayed: no record, the stream's size. (The
+        // mock replays its layers with the gateway's own compositor; a
+        // format crate has its own.)
+        let (cw, ch) = self.canvas;
+        let shown = Image::from_rgba8(layer.width, layer.height, pixels.to_vec())
+            .map_err(|_| bad("picture"))?
+            .with_page(Page::new(cw, ch).with_offset(layer.page.x, layer.page.y))
+            .with_dispose(layer.dispose)
+            .with_blend(layer.blend);
+        self.seen.push(shown);
+        let opts = LayerOptions::new().with_background_rgba16(self.background);
+        let canvases = layers::coalesce_with(&self.seen, &opts).map_err(|_| bad("composite"))?;
+        let last = canvases.last().ok_or_else(|| bad("composite"))?;
+        self.ready.push(VideoFrame {
             pts: packet.pts,
             planes: vec![VideoPlane {
-                stride: layer.width as usize * 4,
-                data: pixels.to_vec(),
+                stride: cw as usize * 4,
+                data: last.to_rgba8().map_err(|_| bad("composite"))?,
             }],
-        };
-        // A whole-canvas replacement is a plain frame; anything else is
-        // a layer and says so.
-        self.ready.push(frame.with_blob(layer.to_blob()));
+        });
         Ok(())
     }
 
@@ -86,15 +154,43 @@ impl Decoder for OxlyDecoder {
 
     fn reset(&mut self) -> CoreResult<()> {
         self.ready.clear();
+        self.seen.clear();
         Ok(())
     }
 }
 
-fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
-    Ok(Box::new(OxlyDecoder {
+fn decoder_for(params: &CodecParameters, layers: bool) -> Box<dyn Decoder> {
+    let mut background = [0u16; 4];
+    for (c, b) in background
+        .iter_mut()
+        .zip(params.extradata.as_chunks::<2>().0)
+    {
+        *c = u16::from_le_bytes(*b);
+    }
+    Box::new(OxlyDecoder {
         id: params.codec_id.clone(),
+        canvas: (params.width.unwrap_or(0), params.height.unwrap_or(0)),
+        background,
+        layers,
+        seen: Vec::new(),
         ready: Vec::new(),
-    }))
+    })
+}
+
+/// The decoder with the `layers` option (unknown options are refused,
+/// as `parse_options` does for every format crate).
+fn make_decoder(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
+    let opts: OxlyDecOpts = parse_options(&params.options)?;
+    Ok(decoder_for(params, opts.layers))
+}
+
+/// The decoder of a crate that has no `layers` option: it declares no
+/// schema, refuses the option and always composites.
+fn make_decoder_without_the_option(params: &CodecParameters) -> CoreResult<Box<dyn Decoder>> {
+    if params.options.get("layers").is_some() {
+        return Err(CoreError::invalid("oxly: unknown option 'layers'"));
+    }
+    Ok(decoder_for(params, false))
 }
 
 struct OxlyEncoder {
@@ -188,9 +284,23 @@ struct OxlyDemuxer {
     pts: i64,
 }
 
-fn open_demuxer(
+/// How a registration of the mock states its loop count.
+#[derive(Clone, Copy, PartialEq)]
+enum Loops {
+    /// The file's field is the number of plays and is reported as it
+    /// is (APNG, WebP, JPEG XL).
+    Plays,
+    /// The file's field counts the repeats after the first pass (GIF);
+    /// the demuxer reports plays — `n + 1`, `0` stays forever.
+    RepeatsReportedAsPlays,
+    /// The same file, reported raw: `oxideav-gif` up to 0.0.17.
+    RepeatsReportedRaw,
+}
+
+fn open_demuxer_as(
     mut input: Box<dyn ReadSeek>,
-    _codecs: &dyn CodecResolver,
+    codec: &str,
+    loops: Loops,
 ) -> CoreResult<Box<dyn Demuxer>> {
     input.seek(SeekFrom::Start(0))?;
     let mut buf = Vec::new();
@@ -202,13 +312,17 @@ fn open_demuxer(
     if buf.get(..4) != Some(MAGIC.as_slice()) {
         return Err(bad("magic"));
     }
-    let (w, h, plays) = (word(4)?, word(8)?, word(12)?);
+    let (w, h, field) = (word(4)?, word(8)?, word(12)?);
     let has_background = *buf.get(16).ok_or_else(|| bad("truncated"))? != 0;
     let colour = buf.get(17..25).ok_or_else(|| bad("truncated"))?;
     let count = word(25)?;
     let mut metadata = Vec::new();
-    if plays != u32::MAX {
-        metadata.push(("loop_count".to_string(), plays.to_string()));
+    if field != u32::MAX {
+        let stated = match loops {
+            Loops::RepeatsReportedAsPlays if field > 0 => field + 1,
+            _ => field,
+        };
+        metadata.push(("loop_count".to_string(), stated.to_string()));
     }
     if has_background {
         let c: Vec<u16> = colour
@@ -234,10 +348,15 @@ fn open_demuxer(
         total += i64::from(delay);
         at += 8 + len;
     }
-    let mut params = CodecParameters::video(CodecId::new(CODEC));
+    let mut params = CodecParameters::video(CodecId::new(codec));
     params.width = Some(w);
     params.height = Some(h);
     params.pixel_format = Some(PixelFormat::Rgba);
+    // What the compositing decoder clears to: this mock, like a GIF,
+    // uses its background colour (transparent black without one).
+    if has_background && codec != "png" {
+        params.extradata = colour.to_vec();
+    }
     Ok(Box::new(OxlyDemuxer {
         streams: vec![StreamInfo {
             index: 0,
@@ -250,6 +369,34 @@ fn open_demuxer(
         frames,
         pts: 0,
     }))
+}
+
+fn open_demuxer(
+    input: Box<dyn ReadSeek>,
+    _codecs: &dyn CodecResolver,
+) -> CoreResult<Box<dyn Demuxer>> {
+    open_demuxer_as(input, CODEC, Loops::Plays)
+}
+
+fn open_demuxer_png(
+    input: Box<dyn ReadSeek>,
+    _codecs: &dyn CodecResolver,
+) -> CoreResult<Box<dyn Demuxer>> {
+    open_demuxer_as(input, "png", Loops::Plays)
+}
+
+fn open_demuxer_gif(
+    input: Box<dyn ReadSeek>,
+    _codecs: &dyn CodecResolver,
+) -> CoreResult<Box<dyn Demuxer>> {
+    open_demuxer_as(input, "gif", Loops::RepeatsReportedAsPlays)
+}
+
+fn open_demuxer_gif_raw(
+    input: Box<dyn ReadSeek>,
+    _codecs: &dyn CodecResolver,
+) -> CoreResult<Box<dyn Demuxer>> {
+    open_demuxer_as(input, "gif", Loops::RepeatsReportedRaw)
 }
 
 impl Demuxer for OxlyDemuxer {
@@ -326,7 +473,10 @@ impl Muxer for OxlyMuxer {
 
     fn write_trailer(&mut self) -> CoreResult<()> {
         let p = &self.stream.params;
+        // The stream's `loop_count` option, in the file's unit; a
+        // GIF's `-1` asks for no loop field.
         let plays = match p.options.get("loop_count") {
+            Some("-1") if p.codec_id.as_str() == "gif" => u32::MAX,
             Some(v) => v.parse::<u32>().map_err(|_| bad("loop count"))?,
             None => u32::MAX,
         };
@@ -358,31 +508,81 @@ fn probe(data: &ProbeData) -> ProbeScore {
     }
 }
 
-fn ctx() -> RuntimeContext {
-    let mut ctx = RuntimeContext::new();
-    let caps = |name: &str| {
-        CodecCapabilities::video(name)
-            .with_intra_only(true)
-            .with_lossless(true)
-            .with_pixel_formats(vec![PixelFormat::Rgba])
-    };
-    ctx.codecs.register(
-        CodecInfo::new(CodecId::new(CODEC))
-            .capabilities(caps("oxly_sw").with_embedded_blob_kind(LayerRecord::kind()))
-            .decoder(make_decoder)
-            .encoder(make_encoder),
-    );
-    ctx.codecs.register(
-        CodecInfo::new(CodecId::new(CODEC_FLAT))
-            .capabilities(caps("oxly_flat_sw"))
-            .decoder(make_decoder)
-            .encoder(make_encoder),
-    );
+fn caps(name: &str) -> CodecCapabilities {
+    CodecCapabilities::video(name)
+        .with_intra_only(true)
+        .with_lossless(true)
+        .with_pixel_formats(vec![PixelFormat::Rgba])
+}
+
+/// The mock's codec the way a format crate with layer support
+/// registers it: the encoder lists the record, the decoder declares
+/// the `layers` option.
+fn layer_codec(id: &str) -> CodecInfo {
+    CodecInfo::new(CodecId::new(id))
+        .capabilities(caps("oxly_sw").with_embedded_blob_kind(LayerRecord::kind()))
+        .decoder(make_decoder)
+        .encoder(make_encoder)
+        .decoder_options::<OxlyDecOpts>()
+}
+
+/// The same codec from a crate without layer support.
+fn flat_codec(id: &str) -> CodecInfo {
+    CodecInfo::new(CodecId::new(id))
+        .capabilities(caps("oxly_flat_sw"))
+        .decoder(make_decoder_without_the_option)
+        .encoder(make_encoder)
+}
+
+fn containers(ctx: &mut RuntimeContext) {
     ctx.containers.register_demuxer(CONTAINER, open_demuxer);
     ctx.containers.register_muxer(CONTAINER, open_muxer);
     ctx.containers.register_extension("oxly", CONTAINER);
     ctx.containers.register_probe(CONTAINER, probe);
+}
+
+fn ctx() -> RuntimeContext {
+    let mut ctx = RuntimeContext::new();
+    ctx.codecs.register(layer_codec(CODEC));
+    ctx.codecs.register(flat_codec(CODEC_FLAT));
+    containers(&mut ctx);
     ctx
+}
+
+/// The format as a crate without the `layers` option registers it:
+/// the decoder always composites, the encoder takes full canvases.
+fn ctx_without_the_option() -> RuntimeContext {
+    let mut ctx = RuntimeContext::new();
+    ctx.codecs.register(flat_codec(CODEC));
+    containers(&mut ctx);
+    ctx
+}
+
+/// The mock registered as container and codec `name` (`gif` or `png`),
+/// with or without layer support; a `gif` without it also reports its
+/// loop field raw, as `oxideav-gif` did up to 0.0.17.
+fn named_ctx(name: &'static str, layer_support: bool) -> RuntimeContext {
+    let mut ctx = RuntimeContext::new();
+    ctx.codecs.register(if layer_support {
+        layer_codec(name)
+    } else {
+        flat_codec(name)
+    });
+    let demuxer = match (name, layer_support) {
+        ("gif", true) => open_demuxer_gif,
+        ("gif", false) => open_demuxer_gif_raw,
+        _ => open_demuxer_png,
+    };
+    ctx.containers.register_demuxer(name, demuxer);
+    ctx.containers.register_muxer(name, open_muxer);
+    ctx.containers.register_extension(name, name);
+    ctx.containers.register_probe(name, probe);
+    ctx
+}
+
+/// Open as stored layers.
+fn open_layers(ctx: &RuntimeContext, bytes: Vec<u8>) -> ImageFile {
+    decode_vec_with(ctx, bytes, &OpenOptions::new().with_layers(true)).unwrap()
 }
 
 fn solid(w: u32, h: u32, c: [u8; 4]) -> Image {
@@ -418,6 +618,15 @@ fn pictures(frames: &[Image]) -> Vec<(Page, u32, u32, Vec<u8>)> {
     frames
         .iter()
         .map(|f| (f.page(), f.width(), f.height(), f.to_rgba8().unwrap()))
+        .collect()
+}
+
+/// The frames' sizes and pixels, whatever canvas each is declared on
+/// (a composited picture is its own canvas).
+fn pixels(frames: &[Image]) -> Vec<(u32, u32, Vec<u8>)> {
+    frames
+        .iter()
+        .map(|f| (f.width(), f.height(), f.to_rgba8().unwrap()))
         .collect()
 }
 
@@ -505,7 +714,7 @@ fn a_layered_list_is_written_as_layers_and_read_back_as_layers() {
     )
     .unwrap();
     assert!(done.layered());
-    let file = decode_vec(&ctx, done.into_bytes()).unwrap();
+    let file = open_layers(&ctx, done.into_bytes());
     assert_eq!((file.len(), file.loop_count()), (frames.len(), Some(3)));
     let back = file.frames();
     // Geometry: the frames inside the canvas come back as they went;
@@ -562,8 +771,8 @@ fn an_encoder_without_the_record_gets_full_canvases() {
     let file = decode_vec(&ctx, done.into_bytes()).unwrap();
     assert!(file.frames().iter().all(Image::is_full_canvas));
     assert_eq!(
-        pictures(file.frames()),
-        pictures(&layers::coalesce(&frames).unwrap())
+        pixels(file.frames()),
+        pixels(&layers::coalesce(&frames).unwrap())
     );
     // A list on two canvases cannot be one layered stream either.
     let mut two = frames.clone();
@@ -590,7 +799,7 @@ fn coalesce_optimise_write_keeps_the_rectangles_small() {
         .optimize(&OptimizeOptions::new().with_transparency(true))
         .unwrap();
     let bytes = small.encode(&ctx, "oxly", &SaveOptions::new()).unwrap();
-    let file = decode_vec(&ctx, bytes.clone()).unwrap();
+    let file = open_layers(&ctx, bytes.clone());
     let back = LayerSequence::from_file(&file).unwrap();
     // The sequence fields survive: canvas, loop count, background.
     assert_eq!(back.canvas_size(), (12, 9));
@@ -651,16 +860,30 @@ fn a_malformed_record_and_the_pixel_budget() {
         .map(|f| u64::from(f.width() * f.height()))
         .sum();
     assert_eq!(own, 144);
-    let exact = crate::OpenOptions::new().with_max_pixels(own);
+    let exact = OpenOptions::new().with_layers(true).with_max_pixels(own);
     assert_eq!(
         crate::decode_vec_with(&ctx, bytes.clone(), &exact)
             .unwrap()
             .len(),
         6
     );
-    let tight = crate::OpenOptions::new().with_max_pixels(own - 1);
+    let tight = OpenOptions::new()
+        .with_layers(true)
+        .with_max_pixels(own - 1);
     assert!(matches!(
         crate::decode_vec_with(&ctx, bytes.clone(), &tight),
+        Err(crate::Error::LimitExceeded(_))
+    ));
+    // Composited, the same file is six canvases.
+    let canvases = OpenOptions::new().with_max_pixels(6 * 108);
+    assert_eq!(
+        decode_vec_with(&ctx, bytes.clone(), &canvases)
+            .unwrap()
+            .len(),
+        6
+    );
+    assert!(matches!(
+        decode_vec_with(&ctx, bytes.clone(), &canvases.with_max_pixels(6 * 108 - 1)),
         Err(crate::Error::LimitExceeded(_))
     ));
     // A decoder handing out a record the gateway cannot read is an
@@ -734,7 +957,7 @@ fn the_canvas_is_stated_on_the_stream_not_in_every_record() {
         assert_eq!(r, LayerRecord::of(frame).on_stream_canvas());
         assert_eq!(LayerRecord::of(frame).page.width, 12);
     }
-    let file = decode_vec(&ctx, bytes.clone()).unwrap();
+    let file = open_layers(&ctx, bytes.clone());
     assert!(
         file.iter()
             .all(|f| f.page().width == 12 && f.page().height == 9)
@@ -745,7 +968,7 @@ fn the_canvas_is_stated_on_the_stream_not_in_every_record() {
     for &at in &records {
         stated[at + 4..at + 12].copy_from_slice(&[12, 0, 0, 0, 9, 0, 0, 0]);
     }
-    let same = decode_vec(&ctx, stated).unwrap();
+    let same = open_layers(&ctx, stated);
     assert_eq!(pictures(same.frames()), pictures(file.frames()));
 }
 
@@ -760,7 +983,7 @@ fn an_opened_file_states_its_canvas_background_and_loop_count_once() {
         .encode_detailed(&ctx, "oxly", &SaveOptions::new())
         .unwrap();
     assert!(done.layered());
-    let file = decode_vec(&ctx, done.into_bytes()).unwrap();
+    let file = open_layers(&ctx, done.into_bytes());
     assert_eq!(file.canvas_size(), (12, 9));
     assert_eq!(file.loop_count(), Some(4));
     assert_eq!(
@@ -810,12 +1033,22 @@ fn a_sequence_saves_to_a_path_and_opens_as_the_same_layers() {
     let path = dir.join("anim.oxly");
     let done = seq.save(&ctx, &path, &SaveOptions::new()).unwrap();
     assert!(done.layered());
-    let file = crate::open(&ctx, &path).unwrap();
+    let file = crate::open_with(&ctx, &path, &OpenOptions::new().with_layers(true)).unwrap();
+    let opened = LayerSequence::open(&ctx, &path, &OpenOptions::new()).unwrap();
+    let shown = crate::open(&ctx, &path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(file.loop_count(), Some(2));
     assert_eq!(
         pictures(file.frames()),
         pictures(seq.clip_to_canvas().unwrap().frames())
+    );
+    // `LayerSequence::open` is that open as a sequence.
+    assert_eq!(pictures(opened.frames()), pictures(file.frames()));
+    assert_eq!(opened.loop_count(), Some(2));
+    // The plain open shows the animation: full canvases.
+    assert_eq!(
+        pixels(shown.frames()),
+        pixels(seq.coalesce().unwrap().frames())
     );
 }
 
@@ -965,4 +1198,235 @@ fn the_sequence_runs_every_list_operation_on_its_own_canvas_and_background() {
         column.to_rgba8().unwrap()[(9 * 12 + 11) * 4..][..4],
         [9, 9, 9, 255]
     );
+}
+
+/// What the layer fields of a list are, frame by frame.
+fn fields(frames: &[Image]) -> Vec<(Page, Dispose, Blend)> {
+    frames
+        .iter()
+        .map(|f| (f.page(), f.dispose(), f.blend()))
+        .collect()
+}
+
+#[test]
+fn a_plain_open_composites_and_a_layered_open_asks_for_the_layers_option() {
+    let ctx = ctx();
+    let seq = LayerSequence::new(animation())
+        .unwrap()
+        .with_loop_count(Some(2))
+        .with_background_rgba8([40, 50, 60, 255]);
+    let bytes = seq.encode(&ctx, "oxly", &SaveOptions::new()).unwrap();
+    let shown = seq.coalesce().unwrap();
+
+    // Default: the decoder is created without the option and hands out
+    // the animation as displayed — full canvases that replace the
+    // canvas, no record, nothing left among the blobs.
+    let plain = decode_vec(&ctx, bytes.clone()).unwrap();
+    assert_eq!(plain.len(), 6);
+    assert_eq!(pixels(plain.frames()), pixels(shown.frames()));
+    for f in &plain {
+        assert!(f.is_full_canvas() && f.frame_blobs().is_empty());
+        assert_eq!(
+            (f.dispose(), f.blend()),
+            (Dispose::Unspecified, Blend::Source)
+        );
+    }
+    assert_eq!(delays(plain.frames()), delays(seq.frames()));
+
+    // `layers`: the stored rectangles with their fields.
+    assert!(opens_layers(&ctx, "oxly") && opens_layers(&ctx, ".OXLY"));
+    let layered = open_layers(&ctx, bytes.clone());
+    let stored = seq.clip_to_canvas().unwrap();
+    assert_eq!(pictures(layered.frames()), pictures(stored.frames()));
+    assert_eq!(fields(layered.frames()), fields(stored.frames()));
+    assert_eq!(delays(layered.frames()), delays(seq.frames()));
+    assert!(layered.iter().any(|f| !f.is_full_canvas()));
+    // What the file states once is the same either way.
+    for file in [&plain, &layered] {
+        assert_eq!(
+            (file.canvas_size(), file.loop_count(), file.background()),
+            (
+                (12, 9),
+                Some(2),
+                Some([40 * 257, 50 * 257, 60 * 257, 0xffff])
+            )
+        );
+    }
+    // Both opens play the same pictures.
+    assert_eq!(
+        pixels(layered.layers().unwrap().coalesce().unwrap().frames()),
+        pixels(plain.frames())
+    );
+    assert_eq!(
+        pixels(plain.layers().unwrap().coalesce().unwrap().frames()),
+        pixels(plain.frames())
+    );
+    // `LayerSequence::decode` is the layered open as a sequence.
+    let decoded = LayerSequence::decode(&ctx, bytes.clone(), &OpenOptions::new()).unwrap();
+    assert_eq!(pictures(decoded.frames()), pictures(layered.frames()));
+    assert_eq!(
+        (
+            decoded.canvas_size(),
+            decoded.loop_count(),
+            decoded.background()
+        ),
+        (seq.canvas_size(), seq.loop_count(), seq.background())
+    );
+
+    // Saved again: the layers go out as layers, byte for byte the file
+    // they came from; the composited pictures as full canvases.
+    let opts = SaveOptions::new();
+    let again = encode_detailed(&ctx, layered.frames(), "oxly", &opts).unwrap();
+    assert!(again.layered());
+    assert_eq!(again.bytes(), bytes.as_slice());
+    let flat = encode_detailed(&ctx, plain.frames(), "oxly", &opts).unwrap();
+    assert!(!flat.layered());
+    assert_eq!(flat.bytes().len(), 29 + 6 * (8 + 28 + 12 * 9 * 4));
+
+    // The caller's own `layers` decoder option wins over the flag, and
+    // works without it.
+    let off = OpenOptions::new()
+        .with_layers(true)
+        .with_decoder_option("layers", "false");
+    let file = decode_vec_with(&ctx, bytes.clone(), &off).unwrap();
+    assert_eq!(pictures(file.frames()), pictures(plain.frames()));
+    let on = OpenOptions::new().with_decoder_option("layers", "true");
+    let file = decode_vec_with(&ctx, bytes.clone(), &on).unwrap();
+    assert_eq!(pictures(file.frames()), pictures(layered.frames()));
+
+    // One picture of a layered open is the first stored rectangle.
+    let first = OpenOptions::new().with_layers(true).with_max_frames(1);
+    let file = decode_vec_with(&ctx, bytes, &first).unwrap();
+    assert_eq!(pictures(file.frames()), pictures(&stored.frames()[..1]));
+}
+
+#[test]
+fn a_decoder_without_the_option_opens_composited_whatever_is_asked() {
+    let ctx = ctx_without_the_option();
+    let frames = animation();
+    let bytes = encode_frames(&ctx, &frames, "oxly", &SaveOptions::new()).unwrap();
+    assert!(!opens_layers(&ctx, "oxly"));
+    assert!(!opens_layers(&ctx, "nothing-registered"));
+    assert!(!encodes_layers(&ctx, "oxly", &SaveOptions::new()));
+    let shown = layers::coalesce(&frames).unwrap();
+    let plain = decode_vec(&ctx, bytes.clone()).unwrap();
+    // Asking for layers is not an error: the option is not sent to a
+    // decoder that does not declare it.
+    let asked = open_layers(&ctx, bytes.clone());
+    for file in [&plain, &asked] {
+        assert_eq!(pixels(file.frames()), pixels(&shown));
+        assert!(file.iter().all(Image::is_full_canvas));
+    }
+    // The sequence of such a file is its canvases and plays the same.
+    let seq = LayerSequence::decode(&ctx, bytes.clone(), &OpenOptions::new()).unwrap();
+    assert_eq!(pictures(seq.coalesce().unwrap().frames()), pictures(&shown));
+    // Sent by name, the unknown option is the decoder's to refuse.
+    let named = OpenOptions::new().with_decoder_option("layers", "true");
+    assert!(decode_vec_with(&ctx, bytes, &named).is_err());
+}
+
+#[test]
+fn the_loop_count_is_plays_with_a_gif_that_reports_plays_and_one_that_reports_repeats() {
+    let frames = vec![
+        solid(4, 4, [1, 1, 1, 255]).with_delay_ticks(5, 100),
+        solid(4, 4, [2, 2, 2, 255]).with_delay_ticks(5, 100),
+    ];
+    // The loop field a GIF stores for `plays`, and what reading it
+    // gives: one play has no field.
+    let cases: [(u32, u32, Option<u32>); 5] = [
+        (0, 0, Some(0)),
+        (1, u32::MAX, None),
+        (2, 1, Some(2)),
+        (3, 2, Some(3)),
+        (65_536, 65_535, Some(65_536)),
+    ];
+    for layer_support in [true, false] {
+        let ctx = named_ctx("gif", layer_support);
+        for (plays, field, read) in cases {
+            let opts = SaveOptions::new().with_loop_count(plays);
+            let bytes = encode_frames(&ctx, &frames, "gif", &opts).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                field,
+                "{plays} plays, layer support {layer_support}"
+            );
+            let file = decode_vec(&ctx, bytes).unwrap();
+            assert_eq!(file.container(), "gif");
+            assert_eq!(
+                file.loop_count(),
+                read,
+                "{plays} plays, layer support {layer_support}"
+            );
+            assert!(file.iter().all(|f| f.loop_count() == read));
+            // The pair itself is the crate's: plays from the one that
+            // has the `layers` option, the raw field from the other.
+            let pair = file
+                .metadata()
+                .iter()
+                .find(|(k, _)| k == "loop_count")
+                .map(|(_, v)| v.as_str());
+            let want = match (read, layer_support) {
+                (None, _) => None,
+                (Some(_), true) => read.map(|n| n.to_string()),
+                (Some(_), false) => Some(field.to_string()),
+            };
+            assert_eq!(pair, want.as_deref());
+            // Written again without a count of its own, the file keeps
+            // its plays.
+            let again = encode_frames(&ctx, file.frames(), "gif", &SaveOptions::new()).unwrap();
+            assert_eq!(
+                decode_vec(&ctx, again).unwrap().loop_count(),
+                read,
+                "{plays} plays, layer support {layer_support}"
+            );
+        }
+    }
+    // Every other container's pair is plays as it stands.
+    let ctx = ctx();
+    for plays in [0u32, 1, 2, 7] {
+        let opts = SaveOptions::new().with_loop_count(plays);
+        let bytes = encode_frames(&ctx, &frames, "oxly", &opts).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), plays);
+        assert_eq!(decode_vec(&ctx, bytes).unwrap().loop_count(), Some(plays));
+    }
+}
+
+#[test]
+fn a_png_background_is_reported_but_is_not_the_canvas_an_animation_clears_to() {
+    let green = [0, 0xffff, 0, 0xffff];
+    let seq = LayerSequence::new(animation())
+        .unwrap()
+        .with_background_rgba16(green);
+    for (name, fill) in [("png", None), ("gif", Some(green))] {
+        let ctx = named_ctx(name, true);
+        let bytes = seq.encode(&ctx, name, &SaveOptions::new()).unwrap();
+        let file = open_layers(&ctx, bytes.clone());
+        assert_eq!(file.container(), name);
+        // The colour the file states is reported whatever the format.
+        assert_eq!(file.background(), Some(green), "{name}");
+        assert_eq!(file.canvas_background(), fill, "{name}");
+        let back = file.layers().unwrap();
+        assert_eq!(back.background(), fill.unwrap_or([0; 4]), "{name}");
+        // Frame 1 clears its rectangle: to the background in a GIF, to
+        // transparent black in an APNG. Pixel (2, 1) of what is shown
+        // after it.
+        let after = back.apply_disposal().unwrap();
+        let px = after.frames()[1].to_rgba8().unwrap();
+        let want = if fill.is_some() {
+            [0, 255, 0, 255]
+        } else {
+            [0, 0, 0, 0]
+        };
+        assert_eq!(px[(12 + 2) * 4..][..4], want, "{name}");
+        // The composited open agrees with the sequence.
+        let plain = decode_vec(&ctx, bytes).unwrap();
+        assert_eq!(
+            pixels(plain.frames()),
+            pixels(back.coalesce().unwrap().frames()),
+            "{name}"
+        );
+        // Written again, the stated colour is still in the file.
+        let again = back.encode(&ctx, name, &SaveOptions::new()).unwrap();
+        assert_eq!(open_layers(&ctx, again).background(), Some(green), "{name}");
+    }
 }

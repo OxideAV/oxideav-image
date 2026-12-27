@@ -68,11 +68,14 @@ pub struct SaveOptions {
     /// `Imagick::setImageIterations` count). `None` leaves the format's
     /// default. Handed to the format as its `loop_count` option — the
     /// encoder's when its declared schema has one, and the muxer's
-    /// stream parameters — in the format's own unit: a GIF counts the
-    /// repeats after the first pass (NETSCAPE2.0, so `1` play writes no
-    /// looping block and `n` writes `n − 1`), APNG `num_plays` and WebP
-    /// Loop Count count the plays. A caller-set `loop_count` option
-    /// wins.
+    /// stream parameters — in the unit of that option: plays for APNG
+    /// `num_plays` and WebP Loop Count; for a GIF the file's own field,
+    /// the repeats after the first pass (NETSCAPE2.0: `1` play writes
+    /// no looping block, `n` writes `n − 1`). The option rather than
+    /// the muxer's `loop_count` metadata pair because the option means
+    /// the same in every released `oxideav-gif`, while the pair counted
+    /// repeats up to 0.0.17 and counts plays after it. A caller-set
+    /// `loop_count` option wins.
     pub loop_count: Option<u32>,
     /// Container string metadata written on top of the first picture's
     /// own ([`Image::container_metadata`]): a pair here replaces every
@@ -235,6 +238,7 @@ impl SaveOptions {
         if self.options.iter().any(|(k, _)| k == "loop_count") {
             return None;
         }
+        // The one format whose option is not in plays (see the field).
         let gif = codec.as_str() == "gif" || container == Some("gif");
         Some(match (gif, plays) {
             (true, 0) => "0".to_string(),
@@ -763,6 +767,22 @@ pub fn support(ctx: &RuntimeContext, format: &str) -> FormatSupport {
         decoder,
         encoder,
     }
+}
+
+/// The codec ids a file of `container` (asked for as `requested`) is
+/// expected to carry: the codec named like the container and the one
+/// an encode would pick for it.
+pub(crate) fn container_codecs(
+    ctx: &RuntimeContext,
+    container: &str,
+    requested: &str,
+) -> Vec<CodecId> {
+    let picked = default_codec_for_container(ctx, container, requested, &SaveOptions::default());
+    let mut ids = vec![CodecId::new(container)];
+    if picked != container {
+        ids.push(CodecId::new(picked.as_str()));
+    }
+    ids
 }
 
 /// Of `names`, the ones that are codec-only in `ctx`
