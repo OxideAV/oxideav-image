@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/OxideAV/oxideav-image/compare/v0.0.10...v0.0.11) - 2026-12-27
+
+### Other
+
+- layered open, plays with either oxideav-gif, canvas background, the per-format layer table, umbrella tests ([#5](https://github.com/OxideAV/oxideav-image/pull/5))
+- Open animations as stored layers on request; loop count is plays with either oxideav-gif; APNG canvas ignores bKGD ([#5](https://github.com/OxideAV/oxideav-image/pull/5))
+
 ## [0.0.10](https://github.com/OxideAV/oxideav-image/compare/v0.0.9...v0.0.10) - 2026-12-27
 
 ### Other
