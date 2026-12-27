@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/OxideAV/oxideav-image/compare/v0.0.9...v0.0.10) - 2026-12-27
+
+### Other
+
+- the layout ladder reads names from the stack (194 -> 87 allocations a picture); layers in the README; single-picture figures ([#5](https://github.com/OxideAV/oxideav-image/pull/5))
+- the canvas stays on the stream, the file states canvas / background / layers, the sequence runs every list operation ([#5](https://github.com/OxideAV/oxideav-image/pull/5))
+- what one picture costs through the registry — time, allocations, bytes ([#5](https://github.com/OxideAV/oxideav-image/pull/5))
+
 ### Added
 
 - `ImageFile::canvas_size`, `ImageFile::background` and
