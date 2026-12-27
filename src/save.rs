@@ -1673,7 +1673,8 @@ fn frame_blobs(img: &Image, group: &Group, opts: &SaveOptions) -> Vec<MetadataBl
     let mut blobs = opts.frame_blobs(img);
     if group.layered {
         blobs.retain(|b| !b.is(&LayerRecord::kind()));
-        blobs.push(LayerRecord::of(img).to_blob());
+        // The canvas is the stream's size, stated once on the stream.
+        blobs.push(LayerRecord::of(img).on_stream_canvas().to_blob());
     }
     blobs
 }

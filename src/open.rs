@@ -73,6 +73,35 @@ impl ImageFile {
         })
     }
 
+    /// The animation's canvas, `(width, height)`: the size of the
+    /// stream the primary picture came from, which every layer of that
+    /// stream is placed on ([`Image::canvas_size`] of the primary
+    /// picture).
+    pub fn canvas_size(&self) -> (u32, u32) {
+        self.primary().canvas_size()
+    }
+
+    /// The animation's background colour as the container states it,
+    /// straight 16-bit RGBA: the demuxer's
+    /// [`BACKGROUND_COLOR_KEY`](crate::BACKGROUND_COLOR_KEY) metadata
+    /// pair. `None` when the file states none or the value does not
+    /// parse.
+    pub fn background(&self) -> Option<[u16; 4]> {
+        self.metadata
+            .iter()
+            .find(|(k, _)| k == crate::layer::BACKGROUND_COLOR_KEY)
+            .and_then(|(_, v)| crate::layer::parse_background(v))
+    }
+
+    /// The file as a layer sequence: its frames with the canvas, loop
+    /// count and background stated once
+    /// ([`LayerSequence::from_file`](crate::LayerSequence::from_file)).
+    /// The frames are cloned (their pixels are copied); the file's
+    /// own pictures are untouched.
+    pub fn layers(&self) -> Result<crate::LayerSequence> {
+        crate::LayerSequence::from_file(self)
+    }
+
     /// The file's metadata blobs: the stream-level blobs of the stream
     /// the primary picture came from (what the demuxer put on that
     /// stream's `CodecParameters` — the ICC profile, Exif, XMP of the

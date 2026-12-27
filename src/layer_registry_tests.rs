@@ -702,3 +702,267 @@ fn a_malformed_record_and_the_pixel_budget() {
         other => panic!("{:?}", other.map(|f| f.len())),
     }
 }
+
+/// Byte offsets of the 28-byte layer record of every frame of an OXLY
+/// file.
+fn record_offsets(file: &[u8]) -> Vec<usize> {
+    let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = 29;
+    (0..word(25))
+        .map(|_| {
+            let here = at + 8;
+            at += 8 + word(at + 4);
+            here
+        })
+        .collect()
+}
+
+#[test]
+fn the_canvas_is_stated_on_the_stream_not_in_every_record() {
+    let ctx = ctx();
+    let frames = animation();
+    let bytes = encode_frames(&ctx, &frames, "oxly", &SaveOptions::new()).unwrap();
+    // The stream carries the canvas; every frame's record leaves it at
+    // 0 × 0 ("the stream's") and states only what varies per layer.
+    assert_eq!(bytes[4..12], [12, 0, 0, 0, 9, 0, 0, 0]);
+    let records = record_offsets(&bytes);
+    assert_eq!(records.len(), frames.len());
+    let clipped = layers::clip_to_canvas(&frames).unwrap();
+    for (&at, frame) in records.iter().zip(&clipped) {
+        let r = LayerRecord::from_bytes(&bytes[at..at + LayerRecord::WIRE_LEN]).unwrap();
+        assert_eq!((r.page.width, r.page.height), (0, 0));
+        assert_eq!(r, LayerRecord::of(frame).on_stream_canvas());
+        assert_eq!(LayerRecord::of(frame).page.width, 12);
+    }
+    let file = decode_vec(&ctx, bytes.clone()).unwrap();
+    assert!(
+        file.iter()
+            .all(|f| f.page().width == 12 && f.page().height == 9)
+    );
+    // A decoder that does repeat the canvas in its records is read the
+    // same way.
+    let mut stated = bytes.clone();
+    for &at in &records {
+        stated[at + 4..at + 12].copy_from_slice(&[12, 0, 0, 0, 9, 0, 0, 0]);
+    }
+    let same = decode_vec(&ctx, stated).unwrap();
+    assert_eq!(pictures(same.frames()), pictures(file.frames()));
+}
+
+#[test]
+fn an_opened_file_states_its_canvas_background_and_loop_count_once() {
+    let ctx = ctx();
+    let seq = LayerSequence::new(animation())
+        .unwrap()
+        .with_loop_count(Some(4))
+        .with_background_rgba8([10, 20, 30, 255]);
+    let done = seq
+        .encode_detailed(&ctx, "oxly", &SaveOptions::new())
+        .unwrap();
+    assert!(done.layered());
+    let file = decode_vec(&ctx, done.into_bytes()).unwrap();
+    assert_eq!(file.canvas_size(), (12, 9));
+    assert_eq!(file.loop_count(), Some(4));
+    assert_eq!(
+        file.background(),
+        Some([10 * 257, 20 * 257, 30 * 257, 0xffff])
+    );
+    let back = file.layers().unwrap();
+    assert_eq!(
+        (back.canvas_size(), back.loop_count(), back.background()),
+        (seq.canvas_size(), seq.loop_count(), seq.background())
+    );
+    assert_shows_same(
+        back.coalesce().unwrap().frames(),
+        seq.coalesce().unwrap().frames(),
+    );
+    // A file that states no background.
+    let bare = decode_vec(
+        &ctx,
+        encode_frames(&ctx, &animation(), "oxly", &SaveOptions::new()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bare.background(), None);
+    // A one-picture file is its own canvas.
+    let one = decode_vec(
+        &ctx,
+        encode_frames(
+            &ctx,
+            &[solid(7, 5, [1, 2, 3, 255])],
+            "oxly",
+            &SaveOptions::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!((one.len(), one.canvas_size()), (1, (7, 5)));
+    assert_eq!(one.layers().unwrap().len(), 1);
+}
+
+#[test]
+fn a_sequence_saves_to_a_path_and_opens_as_the_same_layers() {
+    let ctx = ctx();
+    let seq = LayerSequence::new(animation())
+        .unwrap()
+        .with_loop_count(Some(2));
+    let dir = std::env::temp_dir().join(format!("oxideav-image-seq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("anim.oxly");
+    let done = seq.save(&ctx, &path, &SaveOptions::new()).unwrap();
+    assert!(done.layered());
+    let file = crate::open(&ctx, &path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(file.loop_count(), Some(2));
+    assert_eq!(
+        pictures(file.frames()),
+        pictures(seq.clip_to_canvas().unwrap().frames())
+    );
+}
+
+#[test]
+fn the_sequence_runs_every_list_operation_on_its_own_canvas_and_background() {
+    let seq = LayerSequence::new(animation())
+        .unwrap()
+        .with_background_rgba8([9, 9, 9, 255]);
+    let opts = seq.layer_options();
+    let shown = seq.coalesce().unwrap();
+    // Each method is the list operation with the sequence's background.
+    for (name, got, want) in [
+        (
+            "optimize_frame",
+            shown.optimize_frame().unwrap(),
+            layers::optimize_frame(shown.frames()).unwrap(),
+        ),
+        (
+            "optimize_plus",
+            shown.optimize_plus().unwrap(),
+            layers::optimize_plus(shown.frames()).unwrap(),
+        ),
+        (
+            "optimize_transparency",
+            seq.optimize_transparency().unwrap(),
+            layers::optimize_transparency_with(seq.frames(), &opts).unwrap(),
+        ),
+        (
+            "apply_disposal",
+            seq.apply_disposal().unwrap(),
+            layers::apply_disposal_with(seq.frames(), &opts).unwrap(),
+        ),
+        (
+            "compare_clear",
+            shown.compare_clear().unwrap(),
+            layers::compare_clear(shown.frames()).unwrap(),
+        ),
+        (
+            "compare_overlay",
+            shown.compare_overlay().unwrap(),
+            layers::compare_overlay(shown.frames()).unwrap(),
+        ),
+        (
+            "remove_zero",
+            seq.remove_zero(),
+            layers::remove_zero(seq.frames()),
+        ),
+        (
+            "clip_to_canvas",
+            seq.clip_to_canvas().unwrap(),
+            layers::clip_to_canvas(seq.frames()).unwrap(),
+        ),
+        (
+            "translate",
+            seq.translate(2, -1).unwrap(),
+            layers::translate(seq.frames(), 2, -1).unwrap(),
+        ),
+        (
+            "with_delay_ticks",
+            seq.with_delay_ticks(7, 100),
+            layers::set_delay_ticks(seq.frames(), 7, 100),
+        ),
+    ] {
+        assert_eq!(pictures(got.frames()), pictures(&want), "{name}");
+        assert_eq!(delays(got.frames()), delays(&want), "{name}");
+        assert_eq!(
+            (got.canvas_size(), got.background(), got.loop_count()),
+            (seq.canvas_size(), seq.background(), seq.loop_count()),
+            "{name}"
+        );
+    }
+    assert_eq!(seq.remove_zero().len(), seq.len() - 1);
+    // The optimised coalesced sequence plays as the animation; the
+    // disposal applied leaves the background where a frame cleared.
+    let opaque: Vec<Image> = animation()
+        .iter()
+        .map(|f| {
+            let mut px = f.to_rgba8().unwrap();
+            px.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+            Image::from_rgba8(f.width(), f.height(), px)
+                .unwrap()
+                .with_page(f.page())
+                .with_dispose(f.dispose())
+                .with_blend(f.blend())
+        })
+        .collect();
+    let opaque = LayerSequence::new(opaque).unwrap().coalesce().unwrap();
+    for small in [
+        opaque.optimize_frame().unwrap(),
+        opaque.optimize_plus().unwrap(),
+        opaque
+            .optimize_frame()
+            .unwrap()
+            .optimize_transparency()
+            .unwrap(),
+    ] {
+        let area =
+            |s: &LayerSequence| -> u32 { s.frames().iter().map(|f| f.width() * f.height()).sum() };
+        assert!(area(&small) * 2 < area(&opaque));
+        let replay = small.coalesce().unwrap();
+        // optimize_plus may add clearing frames: compare what is shown
+        // for a delay, which here is every frame of the input.
+        if replay.len() == opaque.len() {
+            assert_shows_same(replay.frames(), opaque.frames());
+        }
+    }
+    let left = seq.apply_disposal().unwrap();
+    assert_eq!(
+        left.frames()[1].to_rgba8().unwrap()[(12 + 2) * 4..][..4],
+        [9, 9, 9, 255]
+    );
+    // trim_bounds makes the frames' bounding box the canvas: from -1,-2
+    // to 42,42.
+    let tight = seq.trim_bounds();
+    assert_eq!(tight.canvas_size(), (43, 44));
+    assert_eq!(tight.frames()[3].page(), Page::new(43, 44));
+    assert_eq!(tight.frames()[0].offset(), (1, 2));
+    assert_eq!(
+        pictures(tight.frames()),
+        pictures(&layers::trim_bounds(seq.frames()))
+    );
+    // composite: a one-frame sequence is drawn onto every frame.
+    let stamp = LayerSequence::new(vec![solid(1, 1, [255, 255, 255, 255])]).unwrap();
+    let stamped = shown.composite(&stamp, 5, 4).unwrap();
+    assert_eq!(stamped.len(), shown.len());
+    for f in stamped.frames() {
+        assert_eq!(f.page(), Page::new(12, 9));
+        assert_eq!(
+            f.to_rgba8().unwrap()[(4 * 12 + 5) * 4..][..4],
+            [255, 255, 255, 255]
+        );
+    }
+    assert_eq!(
+        pictures(stamped.frames()),
+        pictures(&layers::composite_layers(shown.frames(), stamp.frames(), 5, 4).unwrap())
+    );
+    // append: side by side on the background.
+    let strip = shown.append(layers::Direction::Horizontal).unwrap();
+    assert_eq!((strip.width(), strip.height()), (12 * 6, 9));
+    let column = seq.append(layers::Direction::Vertical).unwrap();
+    assert_eq!(
+        (column.width(), column.height()),
+        (12, 9 + 3 + 5 + 3 + 2 + 2)
+    );
+    // Below the 4-wide second frame the column shows the background.
+    assert_eq!(
+        column.to_rgba8().unwrap()[(9 * 12 + 11) * 4..][..4],
+        [9, 9, 9, 255]
+    );
+}

@@ -297,6 +297,14 @@ impl LayerRecord {
         }
     }
 
+    /// The same record with the canvas left to the stream (`0 × 0`):
+    /// the form the gateway writes, the canvas being the stream's
+    /// `width × height` and stated there once.
+    pub fn on_stream_canvas(mut self) -> Self {
+        self.page = self.page.with_size(0, 0);
+        self
+    }
+
     /// The same record with another disposal.
     pub fn with_dispose(mut self, dispose: Dispose) -> Self {
         self.dispose = dispose;

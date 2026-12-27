@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::layer::{BACKGROUND_COLOR_KEY, Page, format_background, parse_background};
 use crate::open::ImageFile;
-use crate::save::SaveOptions;
+use crate::save::{Encoded, SaveOptions};
 use oxideav_core::RuntimeContext;
 
 /// A layer sequence: the frames of an animation — each with its
@@ -60,12 +60,7 @@ impl LayerSequence {
     pub fn from_file(file: &ImageFile) -> Result<Self> {
         let mut seq = Self::new(file.frames().to_vec())?;
         seq.loop_count = file.loop_count();
-        if let Some(bg) = file
-            .metadata()
-            .iter()
-            .find(|(k, _)| k == BACKGROUND_COLOR_KEY)
-            .and_then(|(_, v)| parse_background(v))
-        {
+        if let Some(bg) = file.background() {
             seq.background = bg;
         }
         Ok(seq)
@@ -180,6 +175,101 @@ impl LayerSequence {
         Ok(self.with_frames(super::deconstruct(&self.frames)?))
     }
 
+    /// [`super::optimize_frame`], for a coalesced sequence: the
+    /// smallest frames, each disposal chosen (pixels below half alpha
+    /// count as transparent; [`optimize`](Self::optimize) has no such
+    /// threshold).
+    pub fn optimize_frame(&self) -> Result<Self> {
+        Ok(self.with_frames(super::optimize_frame(&self.frames)?))
+    }
+
+    /// [`super::optimize_plus`]: [`optimize_frame`](Self::optimize_frame)
+    /// allowed to add clearing frames and to fold repeated ones.
+    pub fn optimize_plus(&self) -> Result<Self> {
+        Ok(self.with_frames(super::optimize_plus(&self.frames)?))
+    }
+
+    /// [`super::optimize_transparency_with`]: every pixel that leaves
+    /// the canvas unchanged made transparent.
+    pub fn optimize_transparency(&self) -> Result<Self> {
+        Ok(self.with_frames(super::optimize_transparency_with(
+            &self.frames,
+            &self.layer_options(),
+        )?))
+    }
+
+    /// [`super::apply_disposal_with`]: the canvas each frame leaves
+    /// for the next.
+    pub fn apply_disposal(&self) -> Result<Self> {
+        Ok(self.with_frames(super::apply_disposal_with(
+            &self.frames,
+            &self.layer_options(),
+        )?))
+    }
+
+    /// [`super::compare_clear`]: each frame cut to the pixels that
+    /// turn transparent.
+    pub fn compare_clear(&self) -> Result<Self> {
+        Ok(self.with_frames(super::compare_clear(&self.frames)?))
+    }
+
+    /// [`super::compare_overlay`]: each frame cut to the changed
+    /// pixels that are visible afterwards.
+    pub fn compare_overlay(&self) -> Result<Self> {
+        Ok(self.with_frames(super::compare_overlay(&self.frames)?))
+    }
+
+    /// [`super::remove_zero`]: frames without a delay dropped (unless
+    /// no frame has one).
+    pub fn remove_zero(&self) -> Self {
+        self.with_frames(super::remove_zero(&self.frames))
+    }
+
+    /// [`super::clip_to_canvas`]: every frame cut to the part inside
+    /// the canvas; the sequence plays the same.
+    pub fn clip_to_canvas(&self) -> Result<Self> {
+        Ok(self.with_frames(super::clip_to_canvas(&self.frames)?))
+    }
+
+    /// [`super::translate`]: every frame moved by `(dx, dy)` on the
+    /// canvas.
+    pub fn translate(&self, dx: i32, dy: i32) -> Result<Self> {
+        Ok(self.with_frames(super::translate(&self.frames, dx, dy)?))
+    }
+
+    /// [`super::trim_bounds`]: the canvas becomes the frames' bounding
+    /// box, the offsets shifted so it starts at `+0+0`.
+    pub fn trim_bounds(&self) -> Self {
+        let frames = super::trim_bounds(&self.frames);
+        let canvas = frames[0].canvas_size();
+        Self {
+            canvas,
+            ..self.with_frames(frames)
+        }
+    }
+
+    /// [`super::composite_layers`]: the frames of `source` drawn onto
+    /// this sequence's, pair by pair (a one-frame sequence pairs with
+    /// every frame of the other), moved by `(dx, dy)`. Canvas,
+    /// background and loop count stay this sequence's.
+    pub fn composite(&self, source: &Self, dx: i32, dy: i32) -> Result<Self> {
+        Ok(self
+            .with_frames(super::composite_layers(
+                &self.frames,
+                &source.frames,
+                dx,
+                dy,
+            )?)
+            .on_canvas())
+    }
+
+    /// [`super::append_with`]: the frames side by side
+    /// ([`Direction::Horizontal`](super::Direction)) or stacked, the
+    /// rest filled with the background.
+    pub fn append(&self, direction: super::Direction) -> Result<Image> {
+        super::append_with(&self.frames, direction, &self.layer_options())
+    }
+
     /// [`super::flatten_with`]: one picture of the canvas.
     pub fn flatten(&self) -> Result<Image> {
         super::flatten_with(&self.frames, &self.layer_options())
@@ -225,6 +315,15 @@ impl LayerSequence {
         self.with_frames(super::set_delay(&self.frames, delay))
     }
 
+    /// Every frame given a delay of `ticks` at `ticks_per_second`.
+    pub fn with_delay_ticks(&self, ticks: u64, ticks_per_second: u32) -> Self {
+        self.with_frames(super::set_delay_ticks(
+            &self.frames,
+            ticks,
+            ticks_per_second,
+        ))
+    }
+
     /// Write the sequence as `format` through the registry
     /// ([`crate::encode_frames`]): the loop count goes out as
     /// [`SaveOptions::loop_count`] (unless `opts` sets one) and a
@@ -237,6 +336,36 @@ impl LayerSequence {
         format: &str,
         opts: &SaveOptions,
     ) -> Result<Vec<u8>> {
+        self.encode_detailed(ctx, format, opts)
+            .map(Encoded::into_bytes)
+    }
+
+    /// [`encode`](Self::encode) with the report of
+    /// [`crate::encode_detailed`]: whether the frames went out as
+    /// layers ([`Encoded::layered`]) and which metadata was kept.
+    pub fn encode_detailed(
+        &self,
+        ctx: &RuntimeContext,
+        format: &str,
+        opts: &SaveOptions,
+    ) -> Result<Encoded> {
+        crate::save::encode_detailed(ctx, &self.frames, format, &self.save_options(opts))
+    }
+
+    /// [`encode`](Self::encode) into the file at `path`, the format
+    /// taken from its extension ([`crate::save_detailed`]).
+    pub fn save(
+        &self,
+        ctx: &RuntimeContext,
+        path: impl AsRef<std::path::Path>,
+        opts: &SaveOptions,
+    ) -> Result<Encoded> {
+        crate::save::save_detailed(ctx, &self.frames, path, &self.save_options(opts))
+    }
+
+    /// `opts` with what the sequence states once: its loop count and
+    /// its background, where `opts` sets neither.
+    fn save_options(&self, opts: &SaveOptions) -> SaveOptions {
         let mut opts = opts.clone();
         if opts.loop_count.is_none()
             && let Some(plays) = self.loop_count
@@ -253,6 +382,6 @@ impl LayerSequence {
                 format_background(self.background),
             );
         }
-        crate::save::encode_frames(ctx, &self.frames, format, &opts)
+        opts
     }
 }
