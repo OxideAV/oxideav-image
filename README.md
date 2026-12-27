@@ -30,7 +30,7 @@ writes PNG and JPEG in addition to HEIF.
 ```toml
 [dependencies]
 oxideav-image = "0.0.7"
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-heif = "0.0.15"
 oxideav-png = "0.1.14"
 oxideav-mjpeg = "0.1.16"
@@ -88,6 +88,7 @@ disposal and blending.
 ```rust
 use oxideav_image::{LayerSequence, OpenOptions, OptimizeOptions, SaveOptions, open, open_with};
 
+let ctx = oxideav_core::RuntimeContext::new();             // with the format crates registered, as above
 let shown = open(&ctx, "anim.gif")?;                        // full canvases
 let file = open_with(&ctx, "anim.gif", &OpenOptions::new().with_layers(true))?;
 println!("{:?} canvas, {:?} plays", file.canvas_size(), file.loop_count());
