@@ -486,8 +486,23 @@ first frame; `from_file(&file)` also reads the file's loop count and
 background. Every frame is put on the sequence's canvas. `coalesce`,
 `optimize`, `deconstruct`, `flatten`, `mosaic`, `merge`, `remove_dups`,
 `select`, `reverse`, `scale_delays`, `with_delay` are the operations
-below run with the sequence's background; `encode(ctx, format, opts)`
-writes it.
+below run with the sequence's background, as are `optimize_frame`,
+`optimize_plus`, `optimize_transparency`, `apply_disposal`,
+`compare_clear`, `compare_overlay`, `remove_zero`, `clip_to_canvas`,
+`translate`, `trim_bounds` (the canvas becomes the bounding box),
+`composite(&other, dx, dy)`, `append(direction)` and
+`with_delay_ticks`; `encode(ctx, format, opts)` / `encode_detailed` /
+`save(ctx, path, opts)` write it.
+
+What an animation states once is held once. An opened file answers
+`ImageFile::canvas_size()`, `loop_count()` and `background()` from the
+stream parameters and the container metadata, and `ImageFile::layers()`
+is the sequence. Per frame there is only what varies per frame: the
+offset, the picture's own size, the delay, the disposal and the
+blending. (`Image::page()` also reports the canvas size and
+`Image::loop_count()` the play count so that a bare `&[Image]` list can
+be composited and written without a second argument; they are two
+plain fields of the picture, not a copy of anything on the heap.)
 
 #### Depth and alpha
 
@@ -633,7 +648,7 @@ carriers; nothing here is specific to a format.
 | Loop count | `Demuxer::metadata` key `loop_count` (plays, `0` = forever) | the `loop_count` option of the encoder (when its schema declares one) and of the muxer's stream parameters; the key is not repeated in `Muxer::set_metadata` |
 | Background colour | `Demuxer::metadata` key `background_color` (`BACKGROUND_COLOR_KEY`): straight RGBA in hexadecimal, `#rrggbbaa` or `#rrrrggggbbbbaaaa`, `#rrggbb` read as opaque (`parse_background` / `format_background`) | `Muxer::set_metadata` key `background_color`, when the muxer carries it (`Muxer::carries_metadata_key`; else it is listed in `Encoded::metadata_dropped`). `LayerSequence::encode` adds it for a background other than transparent black |
 | Delay | the packet's `duration` in the stream time base (*Timing*) | each packet's `pts` / `dts` / `duration` |
-| Rectangle, disposal, blending | the frame's metadata blob of kind `image-layer` (`LayerRecord`) | a frame blob of kind `image-layer` on every frame, for an encoder whose `CodecCapabilities::embedded_blob_kinds` lists the kind |
+| Rectangle, disposal, blending | the frame's metadata blob of kind `image-layer` (`LayerRecord`) | a frame blob of kind `image-layer` on every frame, for an encoder whose `CodecCapabilities::embedded_blob_kinds` lists the kind; its canvas words are `0` — the canvas is the stream's size and is stated there only (`LayerRecord::on_stream_canvas`) |
 
 `LayerRecord` is 28 bytes, little-endian: version `1`; disposal (`0`
 unspecified, `1` none, `2` background, `3` previous); blending (`0`
@@ -730,6 +745,33 @@ What is left of `coalesce` is the copy of the canvas each output frame
 is, which is why threads add little there: the copies are bound by
 memory bandwidth. Output is the same at every budget. `optimize_layers`
 brings this animation to 4.29 % of its coalesced area.
+
+**One picture.** `cargo bench --bench single` measures what the gateway
+itself costs on a one-picture file — open + decode and encode through
+the registry with the test fixture's stored-bytes format, so no codec
+work is in the figures — as the median time of a call, its heap
+allocations and the bytes they ask for. The layer model adds nothing to
+this path: a picture's layer fields are plain values inside `Image`
+(208 bytes in all), no record is attached or looked for beyond one
+blob-kind lookup on the decoded frame, and the layered branch of an
+encode is taken for lists of more than one frame only.
+
+| Case (1920×1080 `Rgba` unless noted) | Time | Allocations | Bytes asked for |
+|---|---|---|---|
+| open + decode | 448 µs | 43 | 33 446 992 |
+| encode, before | 679 µs | 194 | 49 774 112 |
+| encode, now | 680–730 µs (run-to-run spread) | 87 | 49 773 458 |
+| open + decode, 64×64 | 2.7–3.2 µs | 43 | 334 928 |
+| encode, 64×64, before → now | 8.4 → 7.9 µs | 194 → 87 | 106 016 → 105 362 |
+| encode, `Yuv420P`, before → now | 290–310 µs | 182 → 92 | 21 780 456 → 21 779 938 |
+
+The 107 allocations an encode lost were the pixel-format ladder
+formatting every candidate layout's name into a `String` several times
+per candidate; it reads the name from a stack buffer now, the order
+unchanged. The bytes are the pictures: the input slice copied once
+(`decode_bytes`), the fixture's own buffers, and on encode one copy of
+the planes into the `Frame` the encoder is sent (`Encoder::send_frame`
+takes a frame that owns its planes).
 
 ## Testing
 

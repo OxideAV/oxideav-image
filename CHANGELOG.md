@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ImageFile::canvas_size`, `ImageFile::background` and
+  `ImageFile::layers` (#5): the animation's canvas, its background
+  colour and the file as a `LayerSequence`, stated once at file level.
+- `LayerSequence` runs the remaining list operations on its own canvas
+  and background (#5): `optimize_frame`, `optimize_plus`,
+  `optimize_transparency`, `apply_disposal`, `compare_clear`,
+  `compare_overlay`, `remove_zero`, `clip_to_canvas`, `translate`,
+  `trim_bounds`, `composite`, `append`, `with_delay_ticks`; and writes
+  itself with `encode_detailed` and `save`.
+- `LayerRecord::on_stream_canvas`: the record with the canvas left to
+  the stream.
+- `cargo bench --bench single`: time, heap allocations and bytes of
+  open + decode and of encode for one picture through the registry.
+
+### Changed
+
+- The `image-layer` record written with each layer leaves its canvas
+  words at `0` ("the stream's"): the canvas is the stream's
+  `width × height` and is no longer repeated in every frame's record.
+  Records that state a canvas are read as before.
+- Encoding allocates less: the pixel-format ladder no longer builds a
+  heap string per candidate layout (194 → 87 allocations for one
+  `Rgba` picture; same order of layouts).
+
 ## [0.0.9](https://github.com/OxideAV/oxideav-image/compare/v0.0.8...v0.0.9) - 2026-12-26
 
 ### Other

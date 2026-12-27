@@ -74,6 +74,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Animations and layers
+
+A multi-frame file is a layer sequence: what the animation states once
+— canvas, background colour, loop count — and per frame its offset on
+the canvas, delay, disposal and blending.
+
+```rust
+use oxideav_image::{LayerSequence, OptimizeOptions, SaveOptions, open};
+
+let file = open(&ctx, "anim.gif")?;
+println!("{:?} canvas, {:?} plays", file.canvas_size(), file.loop_count());
+for f in &file {
+    println!("{} {:?} {:?} {:?}", f.page(), f.delay(), f.dispose(), f.blend());
+}
+
+let seq: LayerSequence = file.layers()?;
+let shown = seq.coalesce()?;                               // every frame a full canvas
+let small = shown.optimize(&OptimizeOptions::new().with_transparency(true))?;
+let still = seq.with_background_rgba8([255, 255, 255, 255]).flatten()?;
+small.save(&ctx, "small.gif", &SaveOptions::default())?;   // layers, where the format's encoder takes them
+```
+
+`oxideav_image::layers` has the same operations on a plain `&[Image]`
+— coalesce, the optimisers (exact, frame, plus, transparency),
+deconstruct / compare, flatten / mosaic / merge, trim, composite of two
+lists, duplicate and zero-delay removal, page and delay edits — at
+8-bit, 16-bit and float depth. `encodes_layers(&ctx, "gif", &opts)`
+tells whether a format's encoder stores sub-rectangles and disposal;
+otherwise the frames are written as full canvases. The rules, the
+measurements and the record layers travel in are in the
+[engineering notes](ENGINEERING.md#layers).
+
 ## Hardware codecs
 
 When the registry holds several implementations of a codec — the

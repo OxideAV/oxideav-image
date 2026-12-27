@@ -64,6 +64,62 @@ enum Family {
     Gray,
 }
 
+/// A layout's label (its `Debug` name) on the stack: the ladder reads
+/// the bit tier and the grey families off the label and orders ties by
+/// it, once per candidate of every encode — no heap string for that.
+/// Zero-padded, so two labels compare as their strings do.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Label {
+    bytes: [u8; Label::CAP],
+}
+
+impl Label {
+    /// Longer than any layout label (the longest are under 20 bytes);
+    /// a longer one would be cut here.
+    const CAP: usize = 40;
+
+    fn of(f: PixelFormat) -> Self {
+        struct Sink(Label, usize);
+        impl std::fmt::Write for Sink {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let room = Label::CAP - self.1;
+                let n = s.len().min(room);
+                self.0.bytes[self.1..self.1 + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.1 += n;
+                Ok(())
+            }
+        }
+        let mut sink = Sink(
+            Label {
+                bytes: [0; Label::CAP],
+            },
+            0,
+        );
+        // The sink never fails.
+        let _ = std::fmt::Write::write_fmt(&mut sink, format_args!("{f:?}"));
+        sink.0
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        let len = self.bytes.iter().position(|b| *b == 0).unwrap_or(Self::CAP);
+        &self.bytes[..len]
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.as_bytes().starts_with(prefix.as_bytes())
+    }
+
+    fn ends_with(&self, suffix: &str) -> bool {
+        self.as_bytes().ends_with(suffix.as_bytes())
+    }
+
+    fn contains(&self, needle: &str) -> bool {
+        self.as_bytes()
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+}
+
 fn family(f: PixelFormat) -> Family {
     if matches!(f, PixelFormat::Cmyk | PixelFormat::CmykInverted) {
         return Family::Cmyk;
@@ -71,7 +127,7 @@ fn family(f: PixelFormat) -> Family {
     if f.chroma_subsampling().is_some() {
         return Family::Yuv;
     }
-    let name = format!("{f:?}");
+    let name = Label::of(f);
     if name.starts_with("Gray") || name.starts_with("Mono") || name.starts_with("Ya") {
         Family::Gray
     } else {
@@ -104,7 +160,7 @@ pub(crate) fn is_deep(f: PixelFormat) -> bool {
     if f.is_float() {
         return true;
     }
-    let name = format!("{f:?}");
+    let name = Label::of(f);
     ["10Le", "12Le", "14Le", "16Le", "48Le", "64Le"]
         .iter()
         .any(|t| name.ends_with(t))
@@ -122,7 +178,7 @@ fn precision(f: PixelFormat) -> u8 {
     if is_deep(f) {
         return 3;
     }
-    let name = format!("{f:?}");
+    let name = Label::of(f);
     if name.contains("555") {
         0
     } else if name.contains("565") {
@@ -170,7 +226,7 @@ fn rank(
     src: PixelFormat,
     transparent: bool,
     f: PixelFormat,
-) -> (u8, u8, u8, u8, u8, u8, u8, String) {
+) -> (u8, u8, u8, u8, u8, u8, u8, Label) {
     // Colour model: distance from the source's, doubled to leave room
     // for a palette rung — quantising to 256 entries loses more than
     // any model change, so `Pal8` ranks after CMYK and before grey for
@@ -213,7 +269,7 @@ fn rank(
         alpha,
         fid,
         planar,
-        format!("{f:?}"),
+        Label::of(f),
     )
 }
 
@@ -639,5 +695,33 @@ mod tests {
         assert!(
             model_distance(Family::Cmyk, Family::Rgb) < model_distance(Family::Cmyk, Family::Yuv)
         );
+    }
+
+    #[test]
+    fn a_label_is_the_layout_name_and_orders_as_it_does() {
+        let all: Vec<P> = crate::fixture::FORMATS
+            .iter()
+            .chain(crate::fixture::PACKED_WORDS)
+            .chain(crate::fixture::JPEG_LIKE_FORMATS)
+            .chain(RUNGS)
+            .chain(LATE_LABELS)
+            .copied()
+            .collect();
+        assert!(all.len() > 40);
+        for &a in &all {
+            let name = format!("{a:?}");
+            assert!(name.len() < Label::CAP, "{name}");
+            assert_eq!(Label::of(a).as_bytes(), name.as_bytes());
+            assert!(Label::of(a).starts_with(&name[..2]) && Label::of(a).ends_with(&name[1..]));
+            assert!(Label::of(a).contains(&name[1..name.len() - 1]));
+            for &b in &all {
+                assert_eq!(
+                    Label::of(a).cmp(&Label::of(b)),
+                    name.cmp(&format!("{b:?}")),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        assert!(!Label::of(P::Rgba).contains("Rgb24") && !Label::of(P::Rgba).ends_with("Le"));
     }
 }
