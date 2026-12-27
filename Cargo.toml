@@ -25,3 +25,7 @@ oxideav-pixfmt = "0.1"
 [[bench]]
 name = "layers"
 harness = false
+
+[[bench]]
+name = "single"
+harness = false
